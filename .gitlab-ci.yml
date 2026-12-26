@@ -1,0 +1,64 @@
+# GitLab CI — PostgREST Sync (Obsidian plugin)
+#
+# Stages: test (vitest) → build (esbuild bundle as job artifacts) → quality.
+#
+# The code_quality job emits a GitLab code-quality report so the artifact
+# contract is satisfied. No linter is configured yet — the report is a valid
+# empty list. When eslint lands (TODO Phase 0, optional), replace the stub
+# with `npx eslint . --format gitlab` (or equivalent) writing to
+# gl-code-quality-report.json.
+
+default:
+  image: node:22
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+variables:
+  npm_config_cache: "$CI_PROJECT_DIR/.npm"
+
+cache:
+  key:
+    files:
+      - package-lock.json
+  paths:
+    - .npm
+
+stages:
+  - test
+  - build
+  - quality
+
+test:
+  stage: test
+  script:
+    - npm ci
+    - npx vitest run
+  artifacts:
+    when: on_failure
+    expire_in: 1 week
+    paths:
+      - .npm/_logs
+
+build:
+  stage: build
+  script:
+    - npm ci
+    - npm run build
+  artifacts:
+    expire_in: 4 weeks
+    paths:
+      - main.js
+      - manifest.json
+
+code_quality:
+  stage: quality
+  script:
+    # Valid empty code-quality report (see header note).
+    - echo "[]" > gl-code-quality-report.json
+  artifacts:
+    reports:
+      codequality: gl-code-quality-report.json
