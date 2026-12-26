@@ -1,0 +1,693 @@
+import { describe, it, expect, beforeAll } from "vitest";
+import {
+  SyncEngine,
+  MASS_PUSH_THRESHOLD,
+  pruneUnknownRows,
+  type SyncApiClient,
+  type VaultLike,
+  type NoteRow,
+} from "./sync";
+import { StateStore, type StateStorage } from "./state";
+import { deriveKey, encryptNote, decryptNote, encryptPath, decryptPath, generateSalt } from "./crypto";
+
+let key: CryptoKey;
+beforeAll(async () => {
+  key = await deriveKey("test-passphrase", generateSalt());
+});
+
+class MemoryVault implements VaultLike {
+  files = new Map<string, string>();
+  deleted: string[] = [];
+  async listFiles() {
+    return [...this.files.keys()];
+  }
+  async read(file: string) {
+    if (!this.files.has(file)) throw new Error(`missing ${file}`);
+    return this.files.get(file)!;
+  }
+  async write(file: string, content: string) {
+    this.files.set(file, content);
+  }
+  async delete(file: string) {
+    this.files.delete(file);
+    this.deleted.push(file);
+  }
+  async exists(file: string) {
+    return this.files.has(file);
+  }
+}
+
+class MemoryApi implements SyncApiClient {
+  rows = new Map<string, NoteRow>();
+  async listSince(watermarkIso: string) {
+    return [...this.rows.values()]
+      .filter((r) => r.updated_at > watermarkIso)
+      .sort((a, b) => a.updated_at.localeCompare(b.updated_at));
+  }
+  async upsert(row: NoteRow) {
+    this.rows.set(row.id, { ...row });
+  }
+  async softDelete(id: string) {
+    const row = this.rows.get(id);
+    if (row) row.deleted_at = new Date().toISOString();
+  }
+  async count() {
+    return this.rows.size;
+  }
+  async fetchAll() {
+    return [...this.rows.values()];
+  }
+  async hardDelete(id: string) {
+    this.rows.delete(id);
+  }
+}
+
+class MemoryStorage implements StateStorage {
+  data: string | null = null;
+  backup: string | null = null;
+  async read() {
+    return this.data;
+  }
+  async write(data: string) {
+    this.data = data;
+  }
+  async readBackup() {
+    return this.backup;
+  }
+  async writeBackup(data: string) {
+    this.backup = data;
+  }
+}
+
+function makeEngine(vault: MemoryVault, api: MemoryApi, storage: MemoryStorage, opts: { exclude?: string[]; deviceId?: string } = {}) {
+  const state = new StateStore(storage);
+  const engine = new SyncEngine({
+    client: api,
+    vault,
+    state,
+    key,
+    deviceId: opts.deviceId ?? "device-a",
+    excludePrefixes: opts.exclude ?? [".obsidian/", ".trash/"],
+    now: () => new Date("2024-06-01T12:00:00Z"),
+  });
+  return { engine, state };
+}
+
+async function seedRemoteNote(api: MemoryApi, content: string, overrides: Partial<NoteRow> = {}): Promise<NoteRow> {
+  const blob = await encryptNote(key, content);
+  const row: NoteRow = {
+    id: crypto.randomUUID(),
+    content: blob.content,
+    iv: blob.iv,
+    device_id: "device-b",
+    rev: 1,
+    updated_at: "2024-05-01T00:00:00Z",
+    deleted_at: null,
+    ...overrides,
+  };
+  api.rows.set(row.id, row);
+  return row;
+}
+
+describe("SyncEngine", () => {
+  it("initial push: uploads all vault files and records state", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note1.md", "# One");
+    vault.files.set("folder/note2.md", "# Two");
+    const api = new MemoryApi();
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage());
+
+    const report = await engine.sync();
+
+    expect(report.pushed).toBe(2);
+    expect(report.errors).toEqual([]);
+    expect(api.rows.size).toBe(2);
+    await state.load();
+    expect(state.allNotes().length).toBe(2);
+    expect(state.watermark).toBe("2024-06-01T12:00:00.000Z");
+  });
+
+  it("excludes .obsidian/ and .trash/ and non-md files", async () => {
+    const vault = new MemoryVault();
+    vault.files.set(".obsidian/app.json", "{}");
+    vault.files.set(".trash/old.md", "gone");
+    vault.files.set("image.png", "binary");
+    vault.files.set("keep.md", "stay");
+    const api = new MemoryApi();
+    const { engine } = makeEngine(vault, api, new MemoryStorage());
+
+    const report = await engine.sync();
+
+    expect(report.pushed).toBe(1);
+    expect(api.rows.size).toBe(1);
+  });
+
+  it("pulls a new remote note into synced/<uuid>.md", async () => {
+    const vault = new MemoryVault();
+    const api = new MemoryApi();
+    const row = await seedRemoteNote(api, "from device B");
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage());
+
+    const report = await engine.sync();
+
+    expect(report.pulled).toBe(1);
+    expect(vault.files.get(`synced/${row.id}.md`)).toBe("from device B");
+    await state.load();
+    expect(state.getNote(row.id)?.path).toBe(`synced/${row.id}.md`);
+  });
+
+  it("pull overwrites an unmodified local file (LWW)", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("shared.md", "original");
+    const api = new MemoryApi();
+    const storage = new MemoryStorage();
+    const { engine, state } = makeEngine(vault, api, storage);
+    await engine.sync(); // push "original"
+
+    // Remote device updates the note after our push.
+    const [id, entry] = state.allNotes()[0];
+    const newer = await encryptNote(key, "remote newer version");
+    api.rows.get(id)!.content = newer.content;
+    api.rows.get(id)!.iv = newer.iv;
+    api.rows.get(id)!.updated_at = "2024-06-02T00:00:00Z";
+    api.rows.get(id)!.rev = 2;
+    void entry;
+
+    const report = await engine.sync();
+
+    expect(report.pulled).toBe(1);
+    expect(report.pushed).toBe(0); // must NOT re-push stale content
+    expect(vault.files.get("shared.md")).toBe("remote newer version");
+  });
+
+  it("detects conflicts: local modified + remote newer -> conflict copy", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("shared.md", "original");
+    const api = new MemoryApi();
+    const storage = new MemoryStorage();
+    const { engine, state } = makeEngine(vault, api, storage, { deviceId: "device-aaaaaaaaaaaa" });
+    await engine.sync();
+
+    const [id] = state.allNotes()[0];
+    const newer = await encryptNote(key, "remote version");
+    api.rows.get(id)!.content = newer.content;
+    api.rows.get(id)!.iv = newer.iv;
+    api.rows.get(id)!.updated_at = "2024-06-02T00:00:00Z";
+
+    vault.files.set("shared.md", "MY LOCAL EDIT"); // diverged locally
+
+    const report = await engine.sync();
+
+    expect(report.conflicts).toBe(1);
+    expect(vault.files.get("shared.md")).toBe("MY LOCAL EDIT"); // local kept
+    const conflictFile = [...vault.files.keys()].find((f) => f.includes("conflict"));
+    expect(conflictFile).toBeTruthy();
+    expect(vault.files.get(conflictFile!)).toBe("remote version");
+    // LWW: local edit gets pushed afterwards
+    expect(report.pushed).toBe(1);
+  });
+
+  it("pushes local modifications with incremented rev", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "v1");
+    const api = new MemoryApi();
+    const { engine } = makeEngine(vault, api, new MemoryStorage());
+    await engine.sync();
+
+    vault.files.set("note.md", "v2");
+    const report = await engine.sync();
+
+    expect(report.pushed).toBe(1);
+    const row = [...api.rows.values()][0];
+    expect(row.rev).toBe(2);
+  });
+
+  it("local delete -> tombstone row and clean state", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("doomed.md", "bye");
+    const api = new MemoryApi();
+    const storage = new MemoryStorage();
+    const { engine, state } = makeEngine(vault, api, storage);
+    await engine.sync();
+
+    vault.files.delete("doomed.md");
+    const report = await engine.sync();
+
+    expect(report.softDeleted).toBe(1);
+    const row = [...api.rows.values()][0];
+    expect(row.deleted_at).toBeTruthy();
+    await state.load();
+    expect(state.allNotes().length).toBe(0);
+  });
+
+  it("remote delete -> removes local file and state", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "v1");
+    const api = new MemoryApi();
+    const storage = new MemoryStorage();
+    const { engine, state } = makeEngine(vault, api, storage);
+    await engine.sync();
+    const [id] = state.allNotes()[0];
+
+    api.rows.get(id)!.deleted_at = "2024-06-02T00:00:00Z";
+    api.rows.get(id)!.updated_at = "2024-06-02T00:00:00Z";
+
+    const report = await engine.sync();
+
+    expect(report.deletedLocal).toBe(1);
+    expect(vault.files.has("note.md")).toBe(false);
+    await state.load();
+    expect(state.allNotes().length).toBe(0);
+  });
+
+  it("rename detection: moved file keeps its UUID, no duplicate row", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("old-name.md", "same content");
+    const api = new MemoryApi();
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage());
+    await engine.sync();
+    const before = [...api.rows.keys()];
+
+    vault.files.delete("old-name.md");
+    vault.files.set("new-name.md", "same content");
+
+    const report = await engine.sync();
+
+    expect(report.renames).toBe(1);
+    expect(report.softDeleted).toBe(0);
+    expect(report.pushed).toBe(1); // rename propagates path_enc on the server
+    expect([...api.rows.keys()]).toEqual(before); // same single row
+    await state.load();
+    expect(state.allNotes()[0][1].path).toBe("new-name.md");
+  });
+
+  it("push includes an encrypted path that round-trips", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("folder/note.md", "hello");
+    const api = new MemoryApi();
+    const { engine } = makeEngine(vault, api, new MemoryStorage());
+    await engine.sync();
+
+    const row = [...api.rows.values()][0];
+    expect(row.path_enc).toBeTruthy();
+    expect(await decryptPath(key, row.path_enc!)).toBe("folder/note.md");
+  });
+
+  it("a fresh device restores the original path from path_enc", async () => {
+    const vault = new MemoryVault(); // empty vault = brand-new install
+    const api = new MemoryApi();
+    // Simulate a row pushed by another device, path encrypted with our key.
+    const content = await encryptNote(key, "restored content");
+    const row: NoteRow = {
+      id: crypto.randomUUID(),
+      content: content.content,
+      iv: content.iv,
+      path_enc: await encryptPath(key, "projects/2024/idea.md"),
+      device_id: "device-b",
+      rev: 1,
+      updated_at: "2024-05-01T00:00:00Z",
+      deleted_at: null,
+    };
+    api.rows.set(row.id, row);
+
+    const { engine } = makeEngine(vault, api, new MemoryStorage());
+    const report = await engine.sync();
+
+    expect(report.pulled).toBe(1);
+    expect(vault.files.get("projects/2024/idea.md")).toBe("restored content");
+    expect([...vault.files.keys()]).not.toContain(`synced/${row.id}.md`);
+  });
+
+  it("falls back to synced/<uuid>.md when path_enc is missing (legacy row)", async () => {
+    const vault = new MemoryVault();
+    const api = new MemoryApi();
+    const row = await seedRemoteNote(api, "legacy row"); // no path_enc
+    const { engine } = makeEngine(vault, api, new MemoryStorage());
+    await engine.sync();
+    expect(vault.files.get(`synced/${row.id}.md`)).toBe("legacy row");
+  });
+
+  it("falls back to synced/<uuid>.md when the decrypted path collides locally", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("taken.md", "untracked local file"); // exists, not in state
+    const api = new MemoryApi();
+    const content = await encryptNote(key, "remote");
+    const row: NoteRow = {
+      id: crypto.randomUUID(),
+      content: content.content,
+      iv: content.iv,
+      path_enc: await encryptPath(key, "taken.md"),
+      device_id: "device-b",
+      rev: 1,
+      updated_at: "2024-05-01T00:00:00Z",
+      deleted_at: null,
+    };
+    api.rows.set(row.id, row);
+    const { engine } = makeEngine(vault, api, new MemoryStorage());
+    await engine.sync();
+    // local untracked file untouched; remote landed under the uuid fallback
+    expect(vault.files.get("taken.md")).toBe("untracked local file");
+    expect(vault.files.get(`synced/${row.id}.md`)).toBe("remote");
+  });
+
+  it("propagates renames: path_enc updates on the next sync after a move", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("old.md", "same content");
+    const api = new MemoryApi();
+    const { engine } = makeEngine(vault, api, new MemoryStorage());
+    await engine.sync();
+
+    vault.files.delete("old.md");
+    vault.files.set("new.md", "same content");
+    await engine.sync(); // rename detection (local)
+
+    const row = [...api.rows.values()][0];
+    expect(await decryptPath(key, row.path_enc!)).toBe("new.md");
+  });
+
+  it("forcePush re-encrypts rows encrypted under a foreign key", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "content");
+    const api = new MemoryApi();
+    const { engine } = makeEngine(vault, api, new MemoryStorage());
+    await engine.sync();
+
+    // Simulate a row encrypted under a different key (garbage ciphertext).
+    const [id] = [...api.rows.keys()];
+    api.rows.get(id)!.content = "!!!foreign-key-ciphertext!!!";
+    api.rows.get(id)!.iv = "!!!";
+
+    const report = await engine.forcePush();
+    expect(report.pushed).toBe(1);
+    expect(report.errors).toEqual([]);
+
+    // The row is decryptable again with our key.
+    const row = api.rows.get(id)!;
+    const plain = await decryptNote(key, { content: row.content, iv: row.iv });
+    expect(plain).toBe("content");
+    expect(row.rev).toBe(2);
+  });
+
+  it("keeps the old watermark when a pull row fails, so it retries next sync", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("a.md", "x");
+    const api = new MemoryApi();
+    const storage = new MemoryStorage();
+    const { engine, state } = makeEngine(vault, api, storage);
+    await engine.sync(); // establishes watermark
+    await state.load();
+    const wm = state.watermark;
+
+    // A row with garbage ciphertext: decryption must fail.
+    const badId = crypto.randomUUID();
+    api.rows.set(badId, {
+      id: badId,
+      content: "!!!not-valid-ciphertext!!!",
+      iv: "!!!",
+      device_id: "device-b",
+      rev: 1,
+      updated_at: "2024-06-02T00:00:00Z",
+      deleted_at: null,
+    });
+
+    const report = await engine.sync();
+    expect(report.errors.some((e) => e.includes(badId))).toBe(true);
+    await state.load();
+    expect(state.watermark).toBe(wm); // NOT advanced — the bad row stays retryable
+
+    // Fix the row; next sync picks it up.
+    const blob = await encryptNote(key, "now decryptable");
+    api.rows.set(badId, {
+      ...api.rows.get(badId)!,
+      content: blob.content,
+      iv: blob.iv,
+    });
+    const report2 = await engine.sync();
+    expect(report2.pulled).toBe(1);
+    expect(report2.errors).toEqual([]);
+    await state.load();
+    expect(state.watermark).not.toBe(wm);
+  });
+
+  it("watermark advances and old rows are not re-pulled", async () => {
+    const vault = new MemoryVault();
+    const api = new MemoryApi();
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage());
+    await seedRemoteNote(api, "old note", { updated_at: "2024-05-01T00:00:00Z" });
+
+    await engine.sync(); // pulls the old note
+    await state.load();
+    // watermark advances to the pull start time (never goes backwards)
+    expect(state.watermark).toBe("2024-06-01T12:00:00.000Z");
+
+    const report = await engine.sync(); // nothing newer
+    expect(report.pulled).toBe(0);
+    expect(vault.files.size).toBe(1); // not duplicated
+  });
+
+  it("mass-push guard: cancels when a stateless device would push many files onto a server that has rows", async () => {
+    const vault = new MemoryVault();
+    for (let i = 0; i < MASS_PUSH_THRESHOLD + 1; i++) vault.files.set(`n${i}.md`, `c${i}`);
+    const api = new MemoryApi();
+    await seedRemoteNote(api, "already on server");
+    const asked: Array<{ files: number; serverRows: number }> = [];
+
+    const engine = new SyncEngine({
+      client: api,
+      vault,
+      state: new StateStore(new MemoryStorage()),
+      key,
+      deviceId: "device-a",
+      excludePrefixes: [".obsidian/", ".trash/"],
+      now: () => new Date("2024-06-01T12:00:00Z"),
+      confirmMassPush: async (info) => {
+        asked.push(info);
+        return false;
+      },
+    });
+    const report = await engine.sync();
+    expect(asked).toEqual([{ files: MASS_PUSH_THRESHOLD + 1, serverRows: 1 }]);
+    expect(report.cancelled).toContain("mass push");
+    expect(report.pushed).toBe(0);
+    expect(api.rows.size).toBe(1); // nothing pushed
+  });
+
+  it("mass-push guard: proceeds when the user confirms", async () => {
+    const vault = new MemoryVault();
+    for (let i = 0; i < MASS_PUSH_THRESHOLD + 1; i++) vault.files.set(`n${i}.md`, `c${i}`);
+    const api = new MemoryApi();
+    await seedRemoteNote(api, "already on server");
+
+    const engine = new SyncEngine({
+      client: api,
+      vault,
+      state: new StateStore(new MemoryStorage()),
+      key,
+      deviceId: "device-a",
+      excludePrefixes: [".obsidian/", ".trash/"],
+      now: () => new Date("2024-06-01T12:00:00Z"),
+      confirmMassPush: async () => true,
+    });
+    const report = await engine.sync();
+    expect(report.cancelled).toBeUndefined();
+    expect(report.pushed).toBe(MASS_PUSH_THRESHOLD + 1);
+    expect(api.rows.size).toBe(MASS_PUSH_THRESHOLD + 2);
+  });
+
+  it("mass-push guard: does not fire on a genuinely empty server (first-time setup)", async () => {
+    const vault = new MemoryVault();
+    for (let i = 0; i < MASS_PUSH_THRESHOLD + 1; i++) vault.files.set(`n${i}.md`, `c${i}`);
+    const api = new MemoryApi();
+
+    const engine = new SyncEngine({
+      client: api,
+      vault,
+      state: new StateStore(new MemoryStorage()),
+      key,
+      deviceId: "device-a",
+      excludePrefixes: [".obsidian/", ".trash/"],
+      now: () => new Date("2024-06-01T12:00:00Z"),
+      confirmMassPush: async () => {
+        throw new Error("guard must not fire when the server is empty");
+      },
+    });
+    const report = await engine.sync();
+    expect(report.pushed).toBe(MASS_PUSH_THRESHOLD + 1);
+    expect(report.cancelled).toBeUndefined();
+  });
+
+  it("state: save rotates the previous version into the backup slot", async () => {
+    const storage = new MemoryStorage();
+    const s = new StateStore(storage);
+    await s.load();
+    s.setNote("a", { path: "a.md", contentHash: "h1", lastSyncedUpdatedAt: "2024-01-01T00:00:00Z", rev: 1 });
+    await s.save();
+    expect(storage.backup).toBeNull(); // nothing to rotate yet
+    s.setNote("b", { path: "b.md", contentHash: "h2", lastSyncedUpdatedAt: "2024-01-02T00:00:00Z", rev: 1 });
+    await s.save();
+    const backup = JSON.parse(storage.backup!);
+    expect(backup.notes.a).toBeTruthy();
+    expect(backup.notes.b).toBeUndefined();
+  });
+
+  it("state: load falls back to the backup when the main file is missing", async () => {
+    const storage = new MemoryStorage();
+    storage.backup = JSON.stringify({
+      watermark: "2024-05-01T00:00:00Z",
+      notes: { x: { path: "x.md", contentHash: "hx", lastSyncedUpdatedAt: "2024-05-01T00:00:00Z", rev: 1 } },
+    });
+    const s = new StateStore(storage);
+    await s.load();
+    expect(s.getNote("x")?.path).toBe("x.md");
+    expect(s.watermark).toBe("2024-05-01T00:00:00Z");
+  });
+
+  it("restore binding: a stateless device re-binds identical local files instead of duplicating", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("folder/note.md", "hello world");
+    const api = new MemoryApi();
+    const blob = await encryptNote(key, "hello world");
+    const pathEnc = await encryptPath(key, "folder/note.md");
+    const id = crypto.randomUUID();
+    api.rows.set(id, {
+      id,
+      content: blob.content,
+      iv: blob.iv,
+      path_enc: pathEnc,
+      device_id: "device-b",
+      rev: 3,
+      updated_at: "2024-05-01T00:00:00Z",
+      deleted_at: null,
+    });
+
+    const state = new StateStore(new MemoryStorage());
+    const engine = new SyncEngine({
+      client: api,
+      vault,
+      state,
+      key,
+      deviceId: "device-a",
+      excludePrefixes: [".obsidian/", ".trash/"],
+      now: () => new Date("2024-06-01T12:00:00Z"),
+      confirmMassPush: async () => {
+        throw new Error("guard must not be needed after binding");
+      },
+    });
+    const report = await engine.sync();
+    expect(report.rebound).toBe(1);
+    expect(report.pushed).toBe(0); // no duplicate row created
+    expect(report.pulled).toBe(1);
+    expect(api.rows.size).toBe(1);
+    // The local file keeps its path; the redundant synced/ copy is gone.
+    expect(vault.files.has("folder/note.md")).toBe(true);
+    expect(vault.files.size).toBe(1);
+    // State now points the row at the original path.
+    expect(state.getNote(id)?.path).toBe("folder/note.md");
+    expect(state.getNote(id)?.serverPath).toBe("folder/note.md");
+  });
+
+  it("restore binding: differing local content is NOT bound (falls through to push)", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "local version");
+    const api = new MemoryApi();
+    const blob = await encryptNote(key, "remote version");
+    const pathEnc = await encryptPath(key, "note.md");
+    const id = crypto.randomUUID();
+    api.rows.set(id, {
+      id,
+      content: blob.content,
+      iv: blob.iv,
+      path_enc: pathEnc,
+      device_id: "device-b",
+      rev: 1,
+      updated_at: "2024-05-01T00:00:00Z",
+      deleted_at: null,
+    });
+
+    const engine = new SyncEngine({
+      client: api,
+      vault,
+      state: new StateStore(new MemoryStorage()),
+      key,
+      deviceId: "device-a",
+      excludePrefixes: [".obsidian/", ".trash/"],
+      now: () => new Date("2024-06-01T12:00:00Z"),
+    });
+    const report = await engine.sync();
+    expect(report.rebound).toBe(0);
+    expect(report.pushed).toBe(1); // local file pushed as its own row
+    expect(api.rows.size).toBe(2);
+    // Remote version preserved at the synced/ fallback path.
+    expect(vault.files.has(`synced/${id}.md`)).toBe(true);
+    expect(vault.files.get("note.md")).toBe("local version");
+  });
+
+  it("pruneUnknownRows deletes only unknown rows past the grace window", async () => {
+    const api = new MemoryApi();
+    const mk = (id: string, updated: string): NoteRow => ({
+      id,
+      content: "c",
+      iv: "i",
+      device_id: "d",
+      rev: 1,
+      updated_at: updated,
+      deleted_at: null,
+    });
+    const now = Date.parse("2024-06-01T12:00:00Z");
+    const known = mk("known", "2020-01-01T00:00:00Z");
+    const stale = mk("stale", "2020-01-01T00:00:00Z");
+    const recent = mk("recent", "2024-06-01T11:59:30Z"); // 30s old < 60s grace
+    api.rows.set(known.id, known);
+    api.rows.set(stale.id, stale);
+    api.rows.set(recent.id, recent);
+
+    const result = await pruneUnknownRows(api, [known.id], 60_000, now);
+    expect(result.pruned).toBe(1);
+    expect(result.skipped).toBe(1);
+    expect(result.errors).toEqual([]);
+    expect(api.rows.has(known.id)).toBe(true); // known row untouched
+    expect(api.rows.has(recent.id)).toBe(true); // too recent, skipped
+    expect(api.rows.has(stale.id)).toBe(false); // orphan pruned
+  });
+
+  it("idle sync writes no state file (a deleted state stays deleted)", async () => {
+    const vault = new MemoryVault();
+    const api = new MemoryApi();
+    const storage = new MemoryStorage();
+    const engine = new SyncEngine({
+      client: api,
+      vault,
+      state: new StateStore(storage),
+      key,
+      deviceId: "device-a",
+      excludePrefixes: [".obsidian/", ".trash/"],
+      now: () => new Date("2024-06-01T12:00:00Z"),
+    });
+    const report = await engine.sync();
+    expect(report.pushed).toBe(0);
+    expect(storage.data).toBeNull(); // nothing changed -> file untouched
+  });
+
+  it("re-pulling an already-synced row is a no-op", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("a.md", "x");
+    const api = new MemoryApi();
+    const state = new StateStore(new MemoryStorage());
+    const engine = new SyncEngine({
+      client: api,
+      vault,
+      state,
+      key,
+      deviceId: "device-a",
+      excludePrefixes: [".obsidian/", ".trash/"],
+      now: () => new Date("2024-06-01T12:00:00Z"),
+    });
+    await engine.sync(); // pushes a.md
+    // Force a full re-pull of everything.
+    await state.setWatermark("1970-01-01T00:00:00Z");
+    const report = await engine.sync();
+    expect(report.pulled).toBe(0); // row already synced at this rev -> skipped
+    expect(report.pushed).toBe(0);
+    expect(vault.files.size).toBe(1);
+  });
+});

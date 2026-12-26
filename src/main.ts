@@ -1,0 +1,997 @@
+import {
+  App,
+  ButtonComponent,
+  Modal,
+  Notice,
+  Plugin,
+  PluginSettingTab,
+  SecretComponent,
+  Setting,
+  TextComponent,
+  requestUrl,
+} from "obsidian";
+import { PostgrestSyncSettings, DEFAULT_SETTINGS, SECRET_IDS } from "./settings";
+import {
+  deriveKey,
+  encryptNote,
+  decryptNote,
+  generateSalt,
+  makeVerifier,
+  verifyPassphrase,
+} from "./crypto";
+import { PostgrestClient, type RequestFn } from "./api";
+import { SyncEngine, pruneUnknownRows, type SyncReport } from "./sync";
+import { StateStore } from "./state";
+import { ObsidianVaultAdapter, PluginFileStorage } from "./vault-adapter";
+import { buildSetupSql } from "./setup-sql";
+
+const STATE_FILE = "sync-state.json";
+const LEGACY_STATE_FILE = "sync-state.json"; // old builds wrote this to the vault root
+
+/** requestUrl adapter (avoids CORS issues in the Obsidian renderer). */
+const requestUrlFn: RequestFn = async (url, init) => {
+  const res = await requestUrl({
+    url,
+    method: init.method ?? "GET",
+    headers: init.headers as Record<string, string>,
+    body: init.body as string | undefined,
+    throw: false,
+  });
+  // Forward response headers — count() needs Content-Range.
+  return { status: res.status, body: res.text, headers: res.headers };
+};
+
+export default class PostgrestSyncPlugin extends Plugin {
+  declare settings: PostgrestSyncSettings;
+
+  async onload(): Promise<void> {
+    await this.loadSettings();
+    if (!this.settings.deviceId) {
+      this.settings.deviceId = crypto.randomUUID();
+      await this.saveSettings();
+    }
+    await this.migrateStateFile();
+    this.addSettingTab(new PostgrestSyncSettingTab(this.app, this));
+
+    this.addCommand({
+      id: "sync-now",
+      name: "Sync now",
+      callback: () => void this.runSync(),
+    });
+
+    this.addCommand({
+      id: "re-encrypt-all",
+      name: "Re-encrypt all notes (after passphrase change)",
+      callback: () => {
+        new OldPassphraseModal(this.app, (old) => void this.reEncryptAll(old)).open();
+      },
+    });
+
+    this.addCommand({
+      id: "force-push-all",
+      name: "Force push all notes (re-encrypt & re-upload with current key)",
+      callback: () => void this.runForcePush(),
+    });
+
+    this.addCommand({
+      id: "prune-orphan-rows",
+      name: "Prune unknown server rows (orphan cleanup)",
+      callback: () => void this.runPruneOrphans(),
+    });
+
+    this.registerTriggers();
+  }
+
+  /** State file lives in the plugin folder: <vault>/.obsidian/plugins/<id>/ */
+  private statePath(): string {
+    return `${this.manifest.dir}/${STATE_FILE}`;
+  }
+
+  /** One-time move of the state file from the vault root (old builds). */
+  private async migrateStateFile(): Promise<void> {
+    try {
+      const adapter = this.app.vault.adapter;
+      if (
+        LEGACY_STATE_FILE !== this.statePath() &&
+        (await adapter.exists(LEGACY_STATE_FILE)) &&
+        !(await adapter.exists(this.statePath()))
+      ) {
+        const data = await adapter.read(LEGACY_STATE_FILE);
+        await adapter.write(this.statePath(), data);
+        await adapter.remove(LEGACY_STATE_FILE);
+      }
+    } catch (e) {
+      console.error("PostgREST Sync: state file migration failed:", e);
+    }
+  }
+
+  // --- Secrets (Obsidian SecretStorage / keychain, encrypted at rest) ---
+  // Settings store the secret NAMES; values are fetched by name from the keychain.
+
+  getPassphrase(): string {
+    return this.app.secretStorage?.getSecret(this.settings.passphraseSecretName) ?? "";
+  }
+
+  getJwtSecret(): string {
+    return this.app.secretStorage?.getSecret(this.settings.jwtSecretName) ?? "";
+  }
+
+  getCustomHeaders(): Record<string, string> {
+    try {
+      return JSON.parse(this.app.secretStorage?.getSecret(this.settings.headersSecretName) ?? "{}");
+    } catch {
+      return {};
+    }
+  }
+
+  setSecret(id: string, value: string): void {
+    this.app.secretStorage?.setSecret(id, value);
+  }
+
+  // --- Phase 5: live sync triggers ---
+
+  private syncDebounceTimer: number | null = null;
+  private syncing = false;
+  private reconcileHandle: number | null = null;
+
+  private isConfigured(): boolean {
+    const s = this.settings;
+    return Boolean(
+      s.baseUrl && this.getJwtSecret() && s.jwtRole && this.getPassphrase(),
+    );
+  }
+
+  // --- Phase 6: failure backoff ---
+
+  private consecutiveFailures = 0;
+  private lastFailureAt = 0;
+
+  /** Exponential backoff after failed syncs, capped at 30 minutes. */
+  private backoffMs(): number {
+    if (this.consecutiveFailures === 0) return 0;
+    return Math.min(30 * 60_000, 30_000 * 2 ** (this.consecutiveFailures - 1));
+  }
+
+  private noteFailure(): void {
+    this.consecutiveFailures++;
+    this.lastFailureAt = Date.now();
+  }
+
+  private noteSuccess(): void {
+    this.consecutiveFailures = 0;
+    this.lastFailureAt = 0;
+  }
+
+  /** Debounced sync after vault changes (30s quiet period + failure backoff). */
+  private scheduleSync(): void {
+    if (this.syncing || !this.isConfigured()) return;
+    if (this.syncDebounceTimer !== null) window.clearTimeout(this.syncDebounceTimer);
+    const earliestNext = this.lastFailureAt + this.backoffMs();
+    const delay = Math.max(30_000, earliestNext - Date.now());
+    this.syncDebounceTimer = window.setTimeout(() => {
+      this.syncDebounceTimer = null;
+      void this.runSync();
+    }, delay);
+  }
+
+  private registerTriggers(): void {
+    // Event-driven: any vault change schedules a debounced sync.
+    // registerEvent auto-cleans on plugin unload.
+    const handler = () => {
+      if (!this.settings.liveSync) return; // manual-only mode
+      this.scheduleSync();
+    };
+    this.registerEvent(this.app.vault.on("create", handler));
+    this.registerEvent(this.app.vault.on("modify", handler));
+    this.registerEvent(this.app.vault.on("delete", handler));
+    this.registerEvent(this.app.vault.on("rename", handler));
+    this.resetReconcileTimer();
+  }
+
+  /** (Re)start the periodic reconciliation interval from settings. */
+  resetReconcileTimer(): void {
+    if (this.reconcileHandle !== null) {
+      window.clearInterval(this.reconcileHandle);
+      this.reconcileHandle = null;
+    }
+    if (!this.settings.liveSync) return; // manual-only mode: no periodic sync
+    const minutes = Math.max(1, this.settings.syncIntervalMinutes);
+    this.reconcileHandle = window.setInterval(() => void this.runSync(), minutes * 60_000);
+    this.register(() => {
+      if (this.reconcileHandle !== null) window.clearInterval(this.reconcileHandle);
+    });
+  }
+
+  private statusBarText: HTMLElement | null = null;
+
+  private setStatus(text: string): void {
+    if (!this.statusBarText) {
+      this.statusBarText = this.addStatusBarItem();
+    }
+    this.statusBarText.setText(text);
+  }
+
+  /** Run one full sync cycle. Returns the report, or null if not configured. */
+  async runSync(): Promise<SyncReport | null> {
+    const s = this.settings;
+    if (!s.baseUrl || !this.getJwtSecret() || !s.jwtRole) {
+      new Notice("PostgREST Sync: configure base URL, JWT secret and role first.");
+      return null;
+    }
+    if (!this.getPassphrase()) {
+      new Notice("PostgREST Sync: set an encryption passphrase first.");
+      return null;
+    }
+    this.setStatus("PostgREST Sync: syncing…");
+    this.syncing = true; // suppress event-triggered syncs during a cycle
+    try {
+      const client = this.buildClient();
+      const state = new StateStore(
+        new PluginFileStorage(this.app.vault.adapter, this.statePath()),
+      );
+      await state.load();
+
+      // The KDF salt must be identical on every device (same passphrase + salt
+      // = same key). It is not secret, so the server's sync_meta table is the
+      // shared source of truth: first device publishes, fresh devices adopt.
+      let saltChanged = false;
+      let serverSalt: string | null = null;
+      try {
+        serverSalt = await client.getMeta("kdf_salt");
+      } catch (e) {
+        console.error("PostgREST Sync: could not read kdf_salt from server:", e);
+        new Notice(
+          "PostgREST Sync: sync_meta table not reachable — run migration 003 so devices can agree on the encryption salt. Continuing with the local salt.",
+        );
+      }
+      if (serverSalt !== null) {
+        const hasLocalNotes = state.allNotes().length > 0;
+        if ((!hasLocalNotes || !s.kdfSalt) && serverSalt !== s.kdfSalt) {
+          // Fresh device (nothing synced yet) adopts the server salt.
+          s.kdfSalt = serverSalt;
+          saltChanged = true;
+          await this.saveSettings();
+        } else if (s.kdfSalt && serverSalt !== s.kdfSalt) {
+          console.error(
+            "PostgREST Sync: local KDF salt differs from server salt — keeping local. Existing notes stay decryptable only with the local salt.",
+          );
+          new Notice(
+            "PostgREST Sync: ⚠ encryption salt mismatch with server — this device keeps its local salt. Notes synced by other devices may not decrypt here.",
+          );
+        }
+      } else if (!s.kdfSalt) {
+        s.kdfSalt = generateSalt();
+        saltChanged = true;
+        await this.saveSettings();
+      }
+      if (s.kdfSalt && serverSalt === null) {
+        try {
+          await client.setMeta("kdf_salt", s.kdfSalt); // publish for other devices
+        } catch (e) {
+          console.error("PostgREST Sync: could not publish kdf_salt:", e);
+        }
+      }
+
+      const key = await deriveKey(this.getPassphrase(), s.kdfSalt);
+      if (saltChanged || !s.kdfVerifier) {
+        // Keep the passphrase verifier in sync with the resolved salt.
+        s.kdfVerifier = await makeVerifier(key);
+        await this.saveSettings();
+      }
+      const engine = new SyncEngine({
+        client,
+        vault: new ObsidianVaultAdapter(this.app.vault),
+        state,
+        key,
+        deviceId: s.deviceId,
+        excludePrefixes: s.excludeGlobs,
+        confirmMassPush: (info) =>
+          new Promise((resolve) => {
+            new MassPushModal(this.app, info, resolve).open();
+          }),
+      });
+      const report = await engine.sync();
+      if (report.cancelled) {
+        new Notice(
+          `PostgREST Sync: cancelled — ${report.cancelled}. The server already holds rows; check your sync state before retrying.`,
+        );
+        this.setStatus("PostgREST Sync: cancelled (mass-push guard)");
+        return report;
+      }
+      const reboundPart = report.rebound ? ` ⟲${report.rebound}` : "";
+      const summary = `↑${report.pushed} ↓${report.pulled} ⚠${report.conflicts} 🗑${report.softDeleted + report.deletedLocal}${reboundPart}`;
+      if (report.errors.length) {
+        // Log only paths/messages, never note content or keys.
+        console.error("PostgREST Sync errors:", report.errors);
+        this.noteFailure();
+        new Notice(`PostgREST Sync done with ${report.errors.length} error(s): ${summary}`);
+        this.setStatus(`PostgREST Sync: ⚠ ${report.errors.length} errors`);
+      } else {
+        this.noteSuccess();
+        new Notice(`PostgREST Sync: ${summary}`);
+        this.setStatus(`PostgREST Sync: ✓ ${new Date().toLocaleTimeString()}`);
+      }
+      return report;
+    } catch (e) {
+      console.error("PostgREST Sync failed:", e);
+      this.noteFailure();
+      new Notice(`PostgREST Sync failed: ${String(e)}`);
+      this.setStatus("PostgREST Sync: ✗ error");
+      return null;
+    } finally {
+      this.syncing = false;
+    }
+  }
+
+  /**
+   * Hard-delete server rows this device's sync state doesn't know about
+   * (orphans left by state resets / failed syncs). Confirms first — destructive.
+   */
+  async runPruneOrphans(): Promise<void> {
+    const s = this.settings;
+    if (!s.baseUrl || !this.getJwtSecret() || !s.jwtRole) {
+      new Notice("PostgREST Sync: configure connection first.");
+      return;
+    }
+    const client = this.buildClient();
+    const state = new StateStore(
+      new PluginFileStorage(this.app.vault.adapter, this.statePath()),
+    );
+    await state.load();
+    const knownIds = state.allNotes().map(([id]) => id);
+    let preview: number;
+    let total: number;
+    try {
+      const rows = await client.fetchAll();
+      total = rows.length;
+      const known = new Set(knownIds);
+      preview = rows.filter((r) => !known.has(r.id)).length;
+    } catch (e) {
+      console.error("PostgREST Sync prune preview failed:", e);
+      new Notice(`PostgREST Sync: could not read server rows: ${String(e)}`);
+      return;
+    }
+    if (preview === 0) {
+      new Notice(`PostgREST Sync: nothing to prune (${total} row(s), all known).`);
+      return;
+    }
+    new PruneModal(
+      this.app,
+      { known: knownIds.length, total, unknown: preview },
+      (ok) => void this.runPrune(ok ? client : null, knownIds),
+    ).open();
+  }
+
+  private async runPrune(
+    client: PostgrestClient | null,
+    knownIds: string[],
+  ): Promise<void> {
+    if (!client) return; // cancelled
+    this.setStatus("PostgREST Sync: pruning orphan rows…");
+    try {
+      const result = await pruneUnknownRows(client, knownIds);
+      new Notice(
+        `PostgREST Sync: pruned ${result.pruned} orphan row(s)` +
+          (result.skipped ? `, skipped ${result.skipped} recent` : "") +
+          (result.errors.length ? `, ${result.errors.length} error(s) — see console` : "") +
+          ".",
+      );
+      if (result.errors.length) {
+        console.error("PostgREST Sync prune errors:", result.errors);
+      }
+      this.setStatus(`PostgREST Sync: ✓ pruned ${result.pruned}`);
+    } catch (e) {
+      console.error("PostgREST Sync prune failed:", e);
+      new Notice(`PostgREST Sync prune failed: ${String(e)}`);
+      this.setStatus("PostgREST Sync: ✗ error");
+    }
+  }
+
+  /** Re-encrypt + re-upload every known note with the current key. */
+  async runForcePush(): Promise<void> {
+    const s = this.settings;
+    if (!s.baseUrl || !this.getJwtSecret() || !s.jwtRole) {
+      new Notice("PostgREST Sync: configure connection first.");
+      return;
+    }
+    if (!this.getPassphrase() || !s.kdfSalt) {
+      new Notice("PostgREST Sync: passphrase/salt not configured — run a normal sync first.");
+      return;
+    }
+    this.setStatus("PostgREST Sync: force pushing…");
+    this.syncing = true;
+    try {
+      const client = this.buildClient();
+      const state = new StateStore(
+        new PluginFileStorage(this.app.vault.adapter, this.statePath()),
+      );
+      // Shared KDF salt agreement (same rule as a normal sync): if sync_meta
+      // is empty (e.g. truncated), publish this device's salt so other devices
+      // agree on the key. Warn on mismatch but proceed — force push is an
+      // explicit repair action.
+      try {
+        const serverSalt = await client.getMeta("kdf_salt");
+        if (serverSalt === null) {
+          await client.setMeta("kdf_salt", s.kdfSalt);
+        } else if (serverSalt !== s.kdfSalt) {
+          new Notice(
+            "PostgREST Sync: WARNING — local KDF salt differs from the server's; force-pushed notes may be undecryptable on other devices.",
+          );
+          console.error("PostgREST Sync: KDF salt mismatch (local vs sync_meta)");
+        }
+      } catch {
+        // sync_meta unreachable — proceed with the local salt
+      }
+      const key = await deriveKey(this.getPassphrase(), s.kdfSalt);
+      const engine = new SyncEngine({
+        client,
+        vault: new ObsidianVaultAdapter(this.app.vault),
+        state,
+        key,
+        deviceId: s.deviceId,
+        excludePrefixes: s.excludeGlobs,
+      });
+      const report = await engine.forcePush();
+      new Notice(`PostgREST Sync: force pushed ${report.pushed} note(s)${report.errors.length ? `, ${report.errors.length} error(s) — see console` : ""}.`);
+      if (report.errors.length) console.error("PostgREST Sync force-push errors:", report.errors);
+      this.setStatus(`PostgREST Sync: ✓ force pushed ${report.pushed}`);
+    } catch (e) {
+      console.error("PostgREST Sync force push failed:", e);
+      new Notice(`PostgREST Sync force push failed: ${String(e)}`);
+      this.setStatus("PostgREST Sync: ✗ error");
+    } finally {
+      this.syncing = false;
+    }
+  }
+
+  /**
+   * Re-encrypt every note in the database with the new passphrase (from keychain),
+   * decrypting with the old one. Tombstones are skipped (never decrypted).
+   */
+  async reEncryptAll(oldPassphrase: string): Promise<void> {
+    const s = this.settings;
+    if (!s.baseUrl || !this.getJwtSecret() || !s.jwtRole) {
+      new Notice("PostgREST Sync: configure connection first.");
+      return;
+    }
+    if (!this.getPassphrase()) {
+      new Notice("PostgREST Sync: set the NEW passphrase in settings first.");
+      return;
+    }
+    if (!s.kdfSalt) {
+      new Notice("PostgREST Sync: no KDF salt found — nothing to re-encrypt.");
+      return;
+    }
+    this.setStatus("PostgREST Sync: re-encrypting…");
+    try {
+      const oldKey = await deriveKey(oldPassphrase, s.kdfSalt);
+      const newKey = await deriveKey(this.getPassphrase(), s.kdfSalt);
+      const client = this.buildClient();
+      const rows = await client.fetchAll();
+      let done = 0;
+      let failed = 0;
+      for (const row of rows) {
+        if (row.deleted_at) continue; // tombstones hold no decryptable content
+        try {
+          const plaintext = await decryptNote(oldKey, { content: row.content, iv: row.iv });
+          const blob = await encryptNote(newKey, plaintext);
+          await client.upsert({
+            ...row,
+            content: blob.content,
+            iv: blob.iv,
+            rev: row.rev + 1,
+            updated_at: new Date().toISOString(),
+            device_id: s.deviceId,
+          });
+          done++;
+        } catch {
+          failed++;
+        }
+      }
+      if (done === 0 && failed > 0) {
+        new Notice("Re-encrypt failed: could not decrypt any notes — is the old passphrase correct?");
+        this.setStatus("PostgREST Sync: ✗ re-encrypt failed");
+        return;
+      }
+      new Notice(`Re-encrypted ${done} note(s)${failed ? `, ${failed} failed` : ""}.`);
+      this.setStatus("PostgREST Sync: ✓ re-encrypted");
+    } catch (e) {
+      console.error("PostgREST Sync re-encrypt failed:", e);
+      new Notice(`Re-encrypt failed: ${String(e)}`);
+      this.setStatus("PostgREST Sync: ✗ re-encrypt failed");
+    }
+  }
+
+  buildClient(): PostgrestClient {
+    const s = this.settings;
+    return new PostgrestClient({
+      baseUrl: s.baseUrl,
+      schema: s.schema,
+      jwtSecret: this.getJwtSecret(),
+      jwtRole: s.jwtRole,
+      customHeaders: this.getCustomHeaders(),
+      deviceId: s.deviceId,
+      fetchFn: requestUrlFn,
+    });
+  }
+
+  onunload(): void {
+    // registerEvent / register clean up listeners and timers automatically.
+  }
+
+  async loadSettings(): Promise<void> {
+    // One-time migration: move legacy plaintext secrets out of data.json
+    // into Obsidian's keychain (SecretStorage).
+    const raw = (await this.loadData()) as Record<string, unknown> | null;
+    if (raw && this.app.secretStorage) {
+      const ss = this.app.secretStorage;
+      let dirty = false;
+      if (typeof raw.passphrase === "string" && raw.passphrase) {
+        if (!ss.getSecret(SECRET_IDS.passphrase)) {
+          ss.setSecret(SECRET_IDS.passphrase, raw.passphrase);
+        }
+        delete raw.passphrase;
+        dirty = true;
+      }
+      if (typeof raw.jwtSecret === "string" && raw.jwtSecret) {
+        if (!ss.getSecret(SECRET_IDS.jwtSecret)) {
+          ss.setSecret(SECRET_IDS.jwtSecret, raw.jwtSecret);
+        }
+        delete raw.jwtSecret;
+        dirty = true;
+      }
+      if (raw.customHeaders && typeof raw.customHeaders === "object") {
+        if (!ss.getSecret(SECRET_IDS.headers)) {
+          ss.setSecret(SECRET_IDS.headers, JSON.stringify(raw.customHeaders));
+        }
+        delete raw.customHeaders;
+        dirty = true;
+      }
+      if (dirty) {
+        await this.saveData(raw);
+      }
+    }
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+  }
+
+  async saveSettings(): Promise<void> {
+    await this.saveData(this.settings);
+  }
+}
+
+/** Shows the generated setup SQL with a copy button. */
+class SetupSqlModal extends Modal {
+  constructor(
+    app: App,
+    private sql: string,
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.createEl("h2", { text: "PostgREST Sync — setup SQL" });
+    contentEl.createEl("p", {
+      text: "Run this once as a database admin (psql), adjusting the role name in the grants. Then reload the PostgREST schema cache (NOTIFY pgrst, 'reload schema';).",
+    });
+    const area = contentEl.createEl("textarea", {
+      cls: "postgrest-sync-sql",
+      attr: { readonly: "true", rows: "22", spellcheck: "false" },
+    });
+    area.value = this.sql;
+    area.style.width = "100%";
+    area.style.fontFamily = "var(--font-monospace)";
+    new ButtonComponent(contentEl)
+      .setButtonText("Copy to clipboard")
+      .setCta()
+      .onClick(async () => {
+        try {
+          await navigator.clipboard.writeText(this.sql);
+          new Notice("Setup SQL copied.");
+        } catch {
+          area.select();
+          new Notice("Clipboard unavailable — text selected, press Cmd+C.");
+        }
+      });
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
+/** Asks for the old passphrase before a re-encrypt run. */
+class PruneModal extends Modal {
+  constructor(
+    app: App,
+    private info: { known: number; total: number; unknown: number },
+    private resolve: (ok: boolean) => void,
+  ) {
+    super(app);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl("h3", { text: "Prune orphan server rows?" });
+    contentEl.createEl("p", {
+      text: `This device's sync state knows ${this.info.known} note(s); the server holds ${this.info.total} row(s). ${this.info.unknown} row(s) are unknown to this device.`,
+    });
+    contentEl.createEl("p", {
+      text: "Unknown rows will be PERMANENTLY deleted (not tombstoned). Only proceed if you are certain no other device holds unsynced copies of them — e.g. right after a restore incident. Rows updated in the last minute are skipped automatically.",
+    });
+    const btns = contentEl.createDiv("modal-button-container");
+    btns.createEl("button", { text: "Cancel" }).onclick = () => {
+      this.resolve(false);
+      this.close();
+    };
+    btns.createEl("button", { text: "Prune" }).onclick = () => {
+      this.resolve(true);
+      this.close();
+    };
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+class MassPushModal extends Modal {
+  constructor(
+    app: App,
+    private info: { files: number; serverRows: number },
+    private resolve: (ok: boolean) => void,
+  ) {
+    super(app);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl("h3", { text: "Confirm mass push" });
+    contentEl.createEl("p", {
+      text: `This device is about to upload ${this.info.files} file(s) as NEW notes, but it has no sync state and the server already holds ${
+        this.info.serverRows === -1 ? "an unknown number of" : this.info.serverRows
+      } row(s).`,
+    });
+    contentEl.createEl("p", {
+      text: "This usually means the sync state was reset while the vault still contains files — continuing will create duplicate notes on the server. Cancel and investigate instead, unless this really is a first-time setup.",
+    });
+    const btns = contentEl.createDiv("modal-button-container");
+    btns.createEl("button", { text: "Cancel" }).onclick = () => {
+      this.resolve(false);
+      this.close();
+    };
+    btns.createEl("button", { text: "Push anyway" }).onclick = () => {
+      this.resolve(true);
+      this.close();
+    };
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+class OldPassphraseModal extends Modal {
+  constructor(
+    app: App,
+    private submit: (oldPassphrase: string) => void,
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.createEl("h2", { text: "Re-encrypt vault" });
+    contentEl.createEl("p", {
+      text: "Enter the OLD passphrase — the one used to encrypt the notes currently in the database. The NEW passphrase is the one stored in the keychain (settings).",
+    });
+    const input = new TextComponent(contentEl);
+    input.inputEl.type = "password";
+    input.setPlaceholder("old passphrase");
+    new ButtonComponent(contentEl)
+      .setButtonText("Re-encrypt")
+      .setCta()
+      .onClick(() => {
+        const value = input.getValue();
+        this.close();
+        if (value) this.submit(value);
+      });
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
+class PostgrestSyncSettingTab extends PluginSettingTab {
+  plugin: PostgrestSyncPlugin;
+
+  constructor(app: App, plugin: PostgrestSyncPlugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display(): void {
+    const { containerEl } = this;
+    containerEl.empty();
+    const s = this.plugin.settings;
+    const save = () => this.plugin.saveSettings();
+
+    containerEl.createEl("h2", { text: "PostgREST Sync" });
+    containerEl.createEl("p", {
+      text: "🔐 Secrets (passphrase, JWT secret, custom headers) are stored in Obsidian's keychain (Settings → Keychain), encrypted at rest. They never appear in data.json.",
+    });
+
+    new Setting(containerEl)
+      .setName("PostgREST base URL")
+      .setDesc("e.g. https://db.example.com")
+      .addText((t) =>
+        t
+          .setPlaceholder("https://db.example.com")
+          .setValue(s.baseUrl)
+          .onChange((v) => {
+            s.baseUrl = v.trim().replace(/\/+$/, "");
+            void save();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Schema")
+      .setDesc("Postgres schema exposing the notes table (e.g. myschema). Leave empty for the default schema.")
+      .addText((t) =>
+        t
+          .setPlaceholder("public (default)")
+          .setValue(s.schema)
+          .onChange((v) => {
+            s.schema = v.trim();
+            void save();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Setup SQL")
+      .setDesc("Generate the CREATE TABLE / grants SQL for your schema (run it once as a database admin — PostgREST cannot execute DDL through the API).")
+      .addButton((b) =>
+        b.setButtonText("Copy setup SQL").onClick(() => {
+          new SetupSqlModal(this.app, buildSetupSql(s.schema, s.jwtRole)).open();
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("Test connection")
+      .setDesc("Checks that the API is reachable and the JWT is accepted.")
+      .addButton((b) =>
+        b.setButtonText("Test").onClick(async () => {
+          if (!s.baseUrl || !this.plugin.getJwtSecret() || !s.jwtRole) {
+            new Notice("Fill in base URL, JWT secret and role first.");
+            return;
+          }
+          const result = await this.plugin.buildClient().testConnection();
+          if (result.ok) {
+            new Notice("✅ Connection OK");
+          } else {
+            console.error("PostgREST Sync connection test failed:", result.detail);
+            new Notice(`❌ Connection failed: ${result.detail ?? "unknown error"} (details in console)`);
+          }
+        }),
+      );
+
+    // JWT secret — SecretComponent is a secret SELECTOR: settings store the
+    // secret's NAME; the value itself lives in the keychain.
+    new Setting(containerEl)
+      .setName("JWT secret")
+      .setDesc("Select an existing keychain secret, or create one whose VALUE is your PostgREST jwt-secret. The plugin signs HS256 tokens from it and the role below.")
+      .addComponent((el) =>
+        new SecretComponent(this.app, el)
+          .setValue(s.jwtSecretName)
+          .onChange((value) => {
+            s.jwtSecretName = value?.trim() || SECRET_IDS.jwtSecret;
+            void save();
+          }),
+      )
+      .addButton((b) =>
+        b.setButtonText("Clear").onClick(() => {
+          this.plugin.setSecret(s.jwtSecretName, "");
+          new Notice("JWT secret value cleared (secret entry kept).");
+          this.display();
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("JWT secret fingerprint")
+      .setDesc("Compare with your server: `printf '%s' \"$JWT_SECRET\" | shasum -a 256 | cut -c1-16` (and length via `printf '%s' \"$JWT_SECRET\" | wc -c`). If they differ, the stored secret is wrong.")
+      .addButton((b) =>
+        b.setButtonText("Show").onClick(async () => {
+          const secret = this.plugin.getJwtSecret();
+          if (!secret) {
+            new Notice("No JWT secret stored.");
+            return;
+          }
+          const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
+          const hex = Array.from(new Uint8Array(digest)).map((x) => x.toString(16).padStart(2, "0")).join("");
+          new Notice(`Stored secret: length ${secret.length}, sha256 ${hex.slice(0, 16)}…`);
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("JWT role")
+      .setDesc('Database role for the generated token ("role" claim). Must exist and be granted to the authenticator role.')
+      .addText((t) =>
+        t
+          .setPlaceholder("sync_user")
+          .setValue(s.jwtRole)
+          .onChange((v) => {
+            s.jwtRole = v.trim();
+            void save();
+          }),
+      );
+
+    // Custom HTTP headers: key/value rows, values kept in the keychain.
+    new Setting(containerEl)
+      .setName("Custom HTTP headers")
+      .setDesc("Sent with every request. Values are stored in the keychain.")
+      .addButton((b) =>
+        b.setButtonText("+ Add header").onClick(() => {
+          headerList.push({ k: "", v: "" });
+          renderHeaders();
+        }),
+      );
+    const headerRowsEl = containerEl.createDiv();
+    let headerList: Array<{ k: string; v: string }> = Object.entries(
+      this.plugin.getCustomHeaders(),
+    ).map(([k, v]) => ({ k, v }));
+    const syncHeaders = (): void => {
+      const record = Object.fromEntries(
+        headerList.filter((h) => h.k.trim()).map((h) => [h.k.trim(), h.v]),
+      );
+      this.plugin.setSecret(s.headersSecretName, JSON.stringify(record));
+    };
+    const renderHeaders = (): void => {
+      headerRowsEl.empty();
+      headerList.forEach((h, i) => {
+        new Setting(headerRowsEl.createDiv())
+          .addText((t) =>
+            t
+              .setPlaceholder("Header name")
+              .setValue(h.k)
+              .onChange((v) => {
+                h.k = v;
+                syncHeaders();
+              }),
+          )
+          .addText((t) =>
+            t
+              .setPlaceholder("Value")
+              .setValue(h.v)
+              .onChange((v) => {
+                h.v = v;
+                syncHeaders();
+              }),
+          )
+          .addButton((b) =>
+            b
+              .setButtonText("✕")
+              .setWarning()
+              .onClick(() => {
+                headerList.splice(i, 1);
+                syncHeaders();
+                renderHeaders();
+              }),
+          );
+      });
+    };
+    renderHeaders();
+
+    new Setting(containerEl)
+      .setName("Live sync")
+      .setDesc(
+        "Event-driven and periodic sync. Turn off to sync only manually " +
+          "(useful for testing or controlled restores).",
+      )
+      .addToggle((t) =>
+        t.setValue(s.liveSync).onChange((v) => {
+          s.liveSync = v;
+          void save();
+          this.plugin.resetReconcileTimer();
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("Reconciliation interval (minutes)")
+      .setDesc("How often to reconcile with the server (event-driven sync runs separately).")
+      .addText((t) =>
+        t
+          .setValue(String(s.syncIntervalMinutes))
+          .onChange((v) => {
+            const n = parseInt(v, 10);
+            if (!Number.isNaN(n) && n >= 1) {
+              s.syncIntervalMinutes = n;
+              void save();
+              this.plugin.resetReconcileTimer();
+            }
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Excluded paths")
+      .setDesc("Vault-relative prefixes, one per line.")
+      .addTextArea((t) =>
+        t
+          .setValue(s.excludeGlobs.join("\n"))
+          .onChange((v) => {
+            s.excludeGlobs = v
+              .split("\n")
+              .map((l) => l.trim())
+              .filter(Boolean);
+            void save();
+          }),
+      );
+
+    containerEl.createEl("h2", { text: "Encryption" });
+
+    // Passphrase — SecretComponent is a secret SELECTOR (settings store the NAME).
+    new Setting(containerEl)
+      .setName("Passphrase")
+      .setDesc("Select an existing keychain secret, or create one whose VALUE is your encryption passphrase. After changing it, run “Re-encrypt all notes” to re-key existing database rows.")
+      .addComponent((el) => {
+        const comp = new SecretComponent(this.app, el)
+          .setValue(s.passphraseSecretName)
+          .onChange((value) => {
+            s.passphraseSecretName = value?.trim() || SECRET_IDS.passphrase;
+            void save();
+            // Refresh salt + verifier after the selection settles (debounced).
+            window.clearTimeout(passTimer);
+            passTimer = window.setTimeout(() => void this.refreshVerifier(), 800);
+          });
+        return comp;
+      })
+      .addButton((b) =>
+        b.setButtonText("Clear").onClick(() => {
+          this.plugin.setSecret(s.passphraseSecretName, "");
+          const st = this.plugin.settings;
+          st.kdfSalt = "";
+          st.kdfVerifier = "";
+          void this.plugin.saveSettings();
+          this.display();
+        }),
+      );
+    let passTimer: number | undefined;
+
+    new Setting(containerEl)
+      .setName("Passphrase status")
+      .setDesc("Validates the stored passphrase against the encrypted verifier.")
+      .addButton((b) =>
+        b.setButtonText("Check").onClick(async () => {
+          const status = await this.checkPassphrase();
+          new Notice(status);
+        }),
+      );
+  }
+
+  /** Regenerate salt + verifier after a passphrase change. */
+  private async refreshVerifier(): Promise<void> {
+    const s = this.plugin.settings;
+    const passphrase = this.plugin.getPassphrase();
+    if (!passphrase) {
+      s.kdfSalt = "";
+      s.kdfVerifier = "";
+      await this.plugin.saveSettings();
+      return;
+    }
+    if (!s.kdfSalt) s.kdfSalt = generateSalt();
+    const key = await deriveKey(passphrase, s.kdfSalt);
+    s.kdfVerifier = await makeVerifier(key);
+    await this.plugin.saveSettings();
+  }
+
+  private async checkPassphrase(): Promise<string> {
+    const s = this.plugin.settings;
+    const passphrase = this.plugin.getPassphrase();
+    if (!passphrase) return "No passphrase set.";
+    if (!s.kdfSalt || !s.kdfVerifier) {
+      await this.refreshVerifier();
+    }
+    const ok = await verifyPassphrase(passphrase, s.kdfSalt, s.kdfVerifier);
+    return ok ? "✅ Passphrase OK" : "❌ Passphrase does not match verifier";
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "id": "postgrest-sync",
+  "name": "PostgREST Sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.11.5",
+  "description": "Backup and sync your Obsidian vault to PostgreSQL via PostgREST with zero-knowledge encryption.",
+  "author": "",
+  "isDesktopOnly": true
+}
