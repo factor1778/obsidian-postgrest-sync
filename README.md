@@ -1,93 +1,376 @@
-# obsidian-postgrest-sync
+# PostgREST Sync
 
+**Back up and sync your Obsidian vault to your own PostgreSQL database — with
+zero-knowledge, end-to-end encryption.**
 
-
-## Getting started
-
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
-
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+Your notes are encrypted *on your device* before they leave it. The database
+only ever stores ciphertext — not your note content, not your note titles or
+folder paths, not your passphrase. You bring your own database and your own
+encryption key; there is no company in the middle, no telemetry, and no
+account.
 
 ```
-cd existing_repo
-git remote add origin https://gitlab.service.local.mbazaraa.com/home-lab-group/obsidian-postgrest-sync.git
-git branch -M main
-git push -uf origin main
+┌─────────────────────────────┐          ┌──────────────────────────────┐
+│  Your device (Obsidian)     │          │  Your server (zero-knowledge)│
+│                             │          │                              │
+│  note.md ──► encrypt ──┐    │  HTTPS   │  ┌────────────────────────┐  │
+│  (AES-256-GCM, your    ├────┼─────────►┼─►│ notes                  │  │
+│   passphrase-derived    │    │  + JWT   │  │ ciphertext · iv ·      │  │
+│   key)                  │    │          │  │ path_enc · rev · ts    │  │
+│  path ──► encrypt ──────┘    │          │  └────────────────────────┘  │
+│  passphrase → OS keychain    │          │  ┌────────────────────────┐  │
+│  JWT minted locally (HS256)  │          │  │ sync_meta (KDF salt)   │  │
+│                             │          │  └────────────────────────┘  │
+└─────────────────────────────┘          └──────────────────────────────┘
 ```
 
-## Integrate with your tools
+**Status:** Phases 0–7 complete, verified against a real two-device setup
+(55/55 tests). Desktop (macOS) in production use — Windows/Linux should work
+(untested). Roadmap: **Phase 8** iOS/mobile, **Phase 9** community store
+release. See `TODO.md`.
 
-* [Set up project integrations](https://gitlab.service.local.mbazaraa.com/home-lab-group/obsidian-postgrest-sync/-/settings/integrations)
+---
 
-## Collaborate with your team
+## Features
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+- 🔒 **Zero-knowledge encryption** — AES-256-GCM per note (random IV), PBKDF2-HMAC-SHA256
+  with 310,000 iterations (OWASP 2023) key derivation, whole-file encryption
+  including YAML frontmatter
+- 🗂️ **Restore with original filenames** — paths are encrypted too (`path_enc`);
+  a fresh device syncs and gets every note back at its original path/folder
+- 🔄 **Multi-device sync** — watermark-based pull, last-writer-wins merge,
+  conflict copies, rename detection (UUID preserved), delete propagation via
+  tombstones
+- ⚡ **Live sync** — event-driven (30s debounce on vault changes) + periodic
+  reconciliation (default 5 min, configurable); manual "Sync now" anytime
+- 🛡️ **Production safety rails** — mass-push confirmation guard, state backup
+  rotation, restore binding (state loss self-heals), orphan-row prune,
+  watermark integrity (failed pulls retry, never skip)
+- 🔑 **Secrets in the OS keychain** — passphrase, JWT secret, and custom
+  headers live in Obsidian's SecretStorage, encrypted at rest; `data.json`
+  holds only non-secret config
+- 🎫 **Self-minting JWTs** — the plugin signs its own HS256 tokens from your
+  `jwt-secret` (role + exp claims, auto re-signed before expiry); no pasted
+  tokens to babysit
+- 🌐 **Proxy-friendly** — arbitrary custom headers per request (e.g. Cloudflare
+  Zero Trust service tokens); works behind any reverse proxy or Zero Trust
+  tunnel
+- 🧰 **Recovery tooling** — force re-push/re-encrypt, passphrase change with
+  re-encryption, orphan cleanup, full runbook below
 
-## Test and Deploy
+---
 
-Use the built-in continuous integration in GitLab.
+## Requirements
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+| Component | Version |
+|---|---|
+| Obsidian (desktop) | **1.11.5+** (SecretStorage requirement) |
+| PostgreSQL | 14+ (any hosting: self-hosted, VPS, RDS, Neon…) |
+| PostgREST | **v16** exposed on your schema |
 
-***
+---
 
-# Editing this README
+## Server setup
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+### 1. Run Postgres + PostgREST (Docker example)
 
-## Suggestions for a good README
+```yaml
+# docker-compose.yml
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vault
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+  postgrest:
+    image: postgrest/postgrest:v16
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"   # bind locally; terminate TLS in front (see §4)
+    environment:
+      PGRST_DB_URI: "postgres://postgres:${DB_PASSWORD}@db:5432/vault"
+      PGRST_DB_SCHEMAS: "obsidian"        # schema the plugin syncs into
+      PGRST_DB_ANON_ROLE: "anon"          # unauthenticated role — keep it powerless
+      PGRST_JWT_SECRET: "${JWT_SECRET}"   # long random string; goes into the plugin too
 
-## Name
-Choose a self-explaining name for your project.
+volumes:
+  pgdata:
+```
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+Key settings:
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+| Setting | Meaning |
+|---|---|
+| `PGRST_DB_SCHEMAS` | Schemas PostgREST exposes. The plugin sends `Accept-Profile`/`Content-Profile` headers matching its schema setting. |
+| `PGRST_DB_ANON_ROLE` | Role used for requests **without** a valid JWT. Give it no grants → anonymous access is denied (what we want). |
+| `PGRST_JWT_SECRET` | HMAC secret PostgREST uses to verify the plugin's HS256 tokens. The `role` claim in the token selects a Postgres role via `SET ROLE` (membership required, below). |
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+### 2. Create the database objects (run as a database admin)
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+```sql
+-- Schema + roles
+create schema if not exists "obsidian";
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+-- authenticator: the role PostgREST connects as; it impersonates JWT roles.
+create role authenticator noinherit login password 'change-me';
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+-- The role named in the plugin's JWT "role" claim.
+-- (Identifiers with dashes/dots/uppercase MUST be double-quoted.)
+create role "obsidian-sync" login password 'change-me';
+grant "obsidian-sync" to authenticator;
+
+-- anon: exists for PGRST_DB_ANON_ROLE, holds nothing.
+create role anon nologin;
+```
+
+Then the tables — the plugin's **Settings → "Copy setup SQL"** button generates
+all of this for *your* schema/role with correct quoting. Manually, in order:
+
+1. **`sql/001_init.sql`** — `notes` table:
+   ```sql
+   id uuid pk · content text (ciphertext) · iv text · path_enc text
+   device_id text · rev bigint · updated_at timestamptz · deleted_at timestamptz
+   ```
+   plus an `updated_at` trigger and a pull index.
+2. **`sql/002_add_path_enc.sql`** — encrypted path column (restore-with-names).
+3. **`sql/003_sync_meta.sql`** — `sync_meta` table holding the shared KDF salt
+   (a salt is *not* secret — it makes the key derivation per-vault and lets
+   devices agree on the encryption key).
+
+Grants + schema-cache reload (required after **each** migration):
+
+```sql
+grant usage on schema "obsidian" to "obsidian-sync";
+grant select, insert, update, delete on "obsidian".notes to "obsidian-sync";
+grant select, insert, update on "obsidian".sync_meta to "obsidian-sync";
+
+NOTIFY pgrst, 'reload schema';   -- without this, PostgREST 404s on new objects
+```
+
+### 3. What the server sees (and never sees)
+
+| Column / table | Content |
+|---|---|
+| `notes.content` | base64 AES-256-GCM ciphertext of the whole file |
+| `notes.iv` | random per-note nonce (base64) |
+| `notes.path_enc` | the vault path, **encrypted** with the same key |
+| `notes.device_id`, `rev`, `updated_at`, `deleted_at` | plaintext metadata (needed for LWW/tombstones) |
+| `sync_meta` | the KDF salt (public by design — the passphrase remains the secret) |
+| **Never stored** | plaintext note content, plaintext paths/titles, filenames, passphrase, keys, JWTs |
+
+### 4. TLS & access control (recommended)
+
+PostgREST should never face the internet directly:
+
+- Put it behind **nginx/Caddy/Traefik** with TLS, or
+- Front it with **Cloudflare Zero Trust** (self-hosted app + service tokens) —
+  the plugin sends your `CF-Access-Client-Id` / `CF-Access-Client-Secret`
+  (or any headers you configure) on every request
+- Keep `PGRST_DB_ANON_ROLE` powerless so even a leaked URL without a valid JWT
+  gets nothing (and without the JWT secret, nobody can mint tokens — and
+  without the passphrase, nobody can read the ciphertext anyway)
+
+---
+
+## Install the plugin
+
+1. Download `main.js` + `manifest.json` (releases) into
+   `<vault>/.obsidian/plugins/postgrest-sync/`
+2. Obsidian → **Settings → Community plugins → Enable plugin** → *PostgREST Sync*
+3. Reload Obsidian if prompted
+
+> Currently desktop-only (`isDesktopOnly: true` in the manifest). Mobile/iOS
+> support is Phase 8.
+
+---
+
+## Configure the plugin
+
+Open **Settings → PostgREST Sync**:
+
+| Setting | What to enter |
+|---|---|
+| **Base URL** | e.g. `https://postgrest.example.com` (or `http://host:3000` on a LAN) |
+| **Schema** | `obsidian` — must match `PGRST_DB_SCHEMAS` / the migration schema |
+| **JWT role** | `obsidian-sync` — the role granted to `authenticator` |
+| **JWT secret** | The exact `PGRST_JWT_SECRET` string (stored in the OS keychain) |
+| **Passphrase** | Your encryption key — **pick a strong one and never lose it**. Stored in the OS keychain. |
+| **Custom headers** | Optional key/value rows (Zero Trust tokens, etc.), keychain-stored |
+| **Reconciliation interval** | Periodic sync cadence (default 5 min) |
+| **Live sync** | Toggle event-driven + periodic sync off for manual-only mode |
+| **Excluded paths** | Default: `.obsidian/`, `.trash/` |
+
+Use the **Test connection** button to verify URL/schema/role/JWT before any
+sync, and **Passphrase status → Check** to validate the passphrase.
+
+### First sync
+
+Enter the passphrase → the plugin derives the key, generates a random KDF
+salt, publishes it to `sync_meta`, and uploads every `.md` file (encrypted).
+Watch the status bar; the notice summarizes `↑pushed ↓pulled ⚠conflicts 🗑deleted`.
+
+### Adding another device
+
+1. Install the plugin in the other device's vault
+2. Enter the **same** URL, schema, role, and JWT secret
+3. Enter the **same passphrase**
+4. **Sync now** → the device adopts the server salt, pulls everything, and
+   restores every note at its **original filename and folder**
+
+---
+
+## Commands (`Cmd/Ctrl+P`)
+
+| Command | What it does |
+|---|---|
+| **Sync now** | Pull server changes, then push local changes |
+| **Force push all notes** | Re-encrypt + re-upload everything with the current key — repairs rows encrypted under a stale key; also publishes/validates the shared salt |
+| **Re-encrypt all notes** | After a passphrase change: asks for the old passphrase in a modal (never stored), decrypts, re-encrypts everything |
+| **Prune unknown server rows** | Hard-deletes rows this device's state doesn't know (orphan cleanup) — preview + confirm modal, 60s recency grace |
+
+---
+
+## Sync model
+
+- **Identity** — stable UUID per note. Paths never leave the device in
+  plaintext; renames are local-only (content-hash matched, UUID preserved).
+- **Pull** — `updated_at > watermark`, ordered; last-writer-wins merge;
+  conflicting edits produce `note (conflict-<device>.md)` copies; deletes are
+  tombstones (`deleted_at`) that propagate both ways.
+- **Push** — content-hash change detection; only modified/new files upload
+  (`rev + 1`). Idempotent — interrupted syncs simply re-run.
+- **Restore binding** — a device with no local state re-binds identical local
+  files to existing server rows (decrypted path + content hash match) instead
+  of duplicating them. **Losing `sync-state.json` is self-healing.**
+
+### Safety rails (Phase 7, all verified live)
+
+1. **Watermark integrity** — the watermark only advances when every pulled row
+   processed cleanly; failures retry next sync instead of being skipped.
+2. **Mass-push guard** — a stateless device pushing ≥25 "new" files while the
+   server already holds rows triggers a confirmation modal (prevents
+   duplicate-note storms from a state reset). Cancelling keeps the device
+   stateless so the guard keeps firing until resolved.
+3. **State backup rotation** — `sync-state.json.bak` automatically guards the
+   live state file.
+4. **Idle no-ops** — nothing changed → nothing written; a deleted state can't
+   be resurrected by a background poll.
+5. **Prune orphans** — manual, confirmed cleanup for rows no device claims.
+
+---
+
+## Security model
+
+| Concern | How it's handled |
+|---|---|
+| Content & paths | AES-256-GCM client-side; server stores ciphertext only |
+| Key derivation | PBKDF2-HMAC-SHA256, 310k iterations + per-vault random salt → non-extractable `CryptoKey`; nothing key-like is persisted |
+| Passphrase / JWT secret / headers | OS keychain via Obsidian SecretStorage (encrypted at rest) |
+| `data.json` | Non-secret config only: URL, schema, role, interval, excludes, KDF salt, verifier ciphertext, deviceId |
+| Auth | Plugin-minted HS256 JWT (role + iat/exp, re-signed 60s before expiry; 30s clock-skew tolerance server-side) |
+| Logging | No code path logs note content, keys, passphrases, or JWTs — console carries paths/error messages only |
+
+**Threat model:** the *database* is zero-knowledge — a leaked DB is useless
+ciphertext. The *device* is trusted: anyone with your unlocked Obsidian (or OS
+keychain) can read secrets through the platform APIs — the same trust model as
+any secrets-storing plugin.
+
+---
+
+## Recovery runbook
+
+| Situation | Fix |
+|---|---|
+| Lost `sync-state.json` (files intact) | Just sync — restore binding re-binds everything. (`.bak` also auto-recovers.) |
+| Duplicate rows in the DB | Delete the duplicate local files → sync (tombstones) → wait ~1 min → **Prune unknown server rows** |
+| A note won't decrypt on one device (`OperationError`) | That row was encrypted under a stale key → on a trusted device run **Force push all notes** |
+| Passphrase changed | **Re-encrypt all notes** (modal asks the old passphrase) |
+| Wiped the DB | `TRUNCATE "obsidian".notes;` → **Force push all notes** from a trusted device (republishes the salt) → other devices re-sync |
+| "sync_meta table not reachable" notice | Run migration `003` + `NOTIFY pgrst, 'reload schema';` |
+
+---
+
+## Troubleshooting
+
+- **404 on `/notes`** — migration not applied, or PostgREST's schema cache not
+  reloaded (`NOTIFY pgrst, 'reload schema';`)
+- **`PGRST204` "column path_enc does not exist"** — run migration `002`
+- **"PostgREST auth failed (HTTP 401/403)"** — JWT secret mismatch, wrong
+  role, role not granted to `authenticator`, or heavy clock skew
+- **`OperationError` on pull for every note** — wrong passphrase on this
+  device (compare with **Passphrase status → Check** on both)
+- **Salt mismatch warning** — `sync_meta.kdf_salt` is the source of truth; a
+  device holding notes under a different salt needs **Force push all notes**
+  from the device that owns them
+- **Console `PostgREST Sync errors: [...]`** — per-note failures with paths;
+  the watermark freezes so affected rows retry automatically once fixed
+
+---
+
+## FAQ
+
+**What happens if I lose my passphrase?**
+The notes are gone — there is no recovery path by design (zero-knowledge).
+The DB administrator could hard-delete rows, but cannot decrypt them.
+
+**Can I change the passphrase later?**
+Yes — set the new passphrase, then run **Re-encrypt all notes** (the modal
+asks for the old one; it's never stored). The KDF salt stays stable.
+
+**Does it work offline?**
+Sync fails gracefully with exponential backoff (30s → 30 min cap) and resumes
+automatically; nothing is lost — pushes are hash-based and idempotent.
+
+**Can I sync two different vaults?**
+One vault per PostgREST schema (the schema holds one shared KDF salt). Use a
+second schema for a second vault.
+
+**What about attachments (images, PDFs)?**
+Not in v1 — markdown only (`.md` files, exclusions configurable).
+
+**Does anything phone home?**
+No. The plugin talks only to the server URL you configure (plus any custom
+headers you add, e.g. Zero Trust). No analytics, no telemetry, no license
+servers.
+
+**Is the source auditable?**
+Yes — TypeScript, no obfuscation, no native dependencies; all crypto isolated
+in `src/crypto.ts` with unit tests. A security audit is documented in
+`AGENTS.md`.
+
+---
 
 ## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+- **Phase 8 — iOS / Obsidian mobile**: SecretStorage-on-mobile verification,
+  WKWebView WebCrypto performance (PBKDF2 on device), no-background-execution
+  lifecycle design, on-device test matrix — see `TODO.md`
+- **Phase 9 — Community store release**: public repo, LICENSE, GitHub release
+  assets, `obsidian-releases` submission PR — desktop-only submission can
+  proceed independently of iOS
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+---
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+## Development
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+```bash
+npm install
+npm run build        # typecheck + esbuild → main.js
+npx vitest run       # 55/55 tests
+```
+
+Layout: `src/main.ts` (plugin + settings UI) · `src/sync.ts` (engine) ·
+`src/crypto.ts` (all crypto) · `src/api.ts` (PostgREST client) ·
+`src/state.ts` (local state) · `src/settings.ts` · `src/vault-adapter.ts` ·
+`sql/` (migrations 001–003). Conventions and audited security notes:
+`AGENTS.md`. Phase status and backlog: `TODO.md`.
+
+---
 
 ## License
-For open source projects, say how it is licensed.
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+MIT — see `LICENSE`.

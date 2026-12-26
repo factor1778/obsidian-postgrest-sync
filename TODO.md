@@ -105,7 +105,7 @@ follow via a later release.
 
 ### Repository & metadata prerequisites
 - [ ] `git init` + initial commit → push to a **public GitHub repo** (Obsidian requires public source; repo is currently not version-controlled)
-- [ ] Add a **LICENSE** file (package.json already declares MIT — add the matching `LICENSE` text; decide and be consistent)
+- [x] Add a **LICENSE** file (MIT — file added, matches package.json declaration)
 - [ ] `manifest.json`: fill `author` (currently empty) + `authorUrl` (valid URL — repo or personal site); keep `minAppVersion: 1.11.5` (accurate — SecretStorage requirement); pick starting `version` (0.1.0 vs 1.0.0)
 - [ ] `package.json`: add `repository` + `author` fields to match the manifest; `build` script already exists (the directory scanner runs `build` → `build:plugin` → `compile`, in that order)
 - [ ] Check **id uniqueness**: search the community directory for `postgrest-sync` conflicts before submitting
