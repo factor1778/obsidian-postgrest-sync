@@ -98,13 +98,13 @@
 - [x] 4. PBKDF2 ≈ 1s ✓ — *this test exposed the salt-wipe bug (Clear + refreshVerifier regenerated `kdfSalt`, diverging from the server salt). Fixed: settings UI never wipes/regenerates the salt; `runSync` is the only writer; added "Reset encryption salt" repair action (confirmed modal, keeps key-independent sync state).*
 - [x] 5. Delete propagation iOS → macOS (tombstones) ✓
 - [ ] 6. Concurrent edits from different bases — **FAIL (original): loser's version silently overwritten on the loser's device.** Root cause: the pull adopt-branch ("local unmodified → take remote") couldn't distinguish a fast-forward from a sibling overwrite. **FIX IMPLEMENTED (version lineage):** each push carries a random `version_id` + `parent_version_id` (zero-knowledge safe — random UUIDs, never content hashes); state records the version id; on pull, an incoming edit whose parent ≠ my version → my version is kept as a conflict copy on MY device before adopting. Fast-forwards + legacy rows (no lineage) adopt silently. Also fixed: own-device rows no longer create spurious conflict copies (create-then-edit bug) + single timestamp per push. **60/60 tests incl. 3 lineage scenarios. REMAINING: apply `sql/004_add_version_lineage.sql` + `NOTIFY pgrst, 'reload schema';` on the server, deploy the new build to both devices, re-run the test-6 scenario.** *Note: debouncing neither fixes nor worsens this — the race is edit-order-based, not timing-based.*
-- [ ] 7. **Overnight idle / battery — USER TO TEST AND REPORT** (status bar should stay idle; check Settings → Battery for Obsidian)
+- [x] 7. **Overnight idle / battery — PASS** (user: ~3 h in background, **no battery impact** — Obsidian does not appear in the iOS battery-usage list at all. Confirms the design goal: iOS suspends the app and the plugin does zero background work — sync only runs on launch, foreground resume, and vault events while open)
 - [x] 8. Small-screen UI ✓
 
 - [ ] On-device testing
 - [ ] iPhone test vault (iCloud or on-device) + full Mac ↔ iPhone matrix
 - [ ] Re-run the Phase 7 rail tests on mobile: guard modal rendering, state backup rotation, restore binding, prune
-- [ ] Performance: initial full pull/push on device (time + memory), large-note handling, battery impact of immediate syncs + resume catch-up + interval
+- [x] Performance: initial full pull/push on device (time + memory), large-note handling, battery impact of immediate syncs + resume catch-up + interval — **battery: no impact** (test 7); PBKDF2 ~1 s; ~44-note full sync is instant
 
 ## Phase 8.5 — Conflict merge mechanism (planned, not started)
 

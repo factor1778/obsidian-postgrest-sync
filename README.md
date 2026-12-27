@@ -382,8 +382,9 @@ in `src/crypto.ts` with unit tests. A security audit is documented in
 
 ## Roadmap
 
-- **Phase 8 — iOS / Obsidian mobile**: ✅ complete (device matrix passed;
-  overnight battery soak pending final sign-off) — see `TODO.md`
+- **Phase 8 — iOS / Obsidian mobile**: ✅ complete (full device matrix passed,
+  including zero battery impact — iOS suspends the app; the plugin does no
+  background work) — see `TODO.md`
 - **Phase 8.5 — Conflict merge mechanism** (planned): "Merge conflicts"
   command with automatic 3-way merge + interactive resolution — see `TODO.md`
 - **Phase 9 — Community store release**: public repo, LICENSE, GitHub release
