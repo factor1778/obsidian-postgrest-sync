@@ -149,11 +149,11 @@ truth) → push mirror → GitHub (public) — see `RELEASING.md`.
 - [x] Add a **LICENSE** file (MIT — file added, matches package.json declaration)
 - [x] `manifest.json`: `author: factor1778` + `authorUrl: https://github.com/factor1778`; `minAppVersion: 1.11.5` kept (accurate — SecretStorage requirement); starting `version: 0.1.0`
 - [x] `package.json`: `author` + `repository` + `homepage` added, matching the manifest; `build` script exists (the directory scanner runs `build` → `build:plugin` → `compile`, in that order)
-- [ ] Check **id uniqueness**: search the community directory for `postgrest-sync` conflicts before submitting
+- [x] Check **id uniqueness** — verified against the live directory (12,277 plugins): `postgrest-sync` is free. Note: a look-alike `postgres-sync` (lanjak) is listed — different id/scope (plaintext + embeddings, no zero-knowledge); be ready for a reviewer question on the difference (ours: E2E encryption, path privacy, lineage conflict preservation)
 - [x] `isDesktopOnly` — **decided: `false` from the first release** (mobile-capable directly; Phase 8 device-verified — no desktop-only-first detour)
 
 ### Release artifacts (what Obsidian actually installs)
-- [ ] Create GitHub release `v0.1.0` with **`main.js` and `manifest.json` as individual release assets** (NOT zipped/bundled — the PR template explicitly checks this); `styles.css` only if one exists (we have none)
+- [x] GitHub release **`v0.1.0` published** via the workflow — assets verified: `main.js` (66 KB) + `manifest.json` as individual files; released manifest version matches the tag, `isDesktopOnly: false`
 - [ ] **Build verification**: the directory rebuilds from source (`npm run build`) and compares against the released `main.js` — keep the build reproducible: committed `package-lock.json` (exists ✓), pinned esbuild/tsc versions, no timestamps/nondeterminism in the bundle
 - [x] **GitHub Actions release workflow added** (`.github/workflows/release.yml` — on `v*` tag: `npm ci` → `npm test` → build → attaches `main.js` + `manifest.json` as individual assets via softprops/action-gh-release); fires on GitHub when the tag propagates from the GitLab mirror
 - [ ] Source must stay readable — reviewers read the TypeScript (no obfuscation; current unminified esbuild bundle is fine)
