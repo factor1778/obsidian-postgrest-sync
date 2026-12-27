@@ -106,3 +106,42 @@ create table notes (
 - **Orphan-row prune:** "Prune unknown server rows" hard-deletes rows the device's state doesn't know (with preview counts, a confirm modal, and a 60s recency grace so in-flight rows from other devices are skipped). Destructive by design — run only when you know no other device holds unsynced copies.
 - **`vault_id`:** not implemented — the shared `kdf_salt` (one per schema) already establishes one-schema-one-vault, so a separate vault identifier would be redundant. Revisit only if multiple vaults per schema ever become a requirement (which would also need per-vault salts).
 - **Transport contract:** `count()` (used by the mass-push guard) depends on the `Content-Range` *response header*, and the `requestUrl` adapter must forward response headers (`headers: res.headers`). Any future transport change must preserve headers, and `count()` returns `-1` (unknown → guard confirms) rather than `0` when the header is missing. Lesson learned: unit tests with an in-memory API once masked a transport that dropped headers — integration-test anything that depends on response metadata.
+## Conflict merging (Phase 8.5)
+
+Modules: `src/merge.ts` (line-based diff3 via `node-diff3` — pure JS, zero deps,
+bundle-safe for iOS), `src/merge-bases.ts` (`BaseStore`: per-note JSON sidecars
+`<plugin>/merge-bases/<uuid>.json` holding the last-synced version's content —
+the merge base candidate), `src/conflicts.ts` (`ConflictIndex`:
+`<plugin>/merge-conflicts.json`, one entry per conflict copy),
+`src/merge-conflicts.ts` (scan/pair/auto-merge/resolve — no Obsidian runtime
+imports, fully unit-tested), `src/merge-modal.ts` (the keep-left/keep-right
+Modal). Sync engine writes sidecars on every version change and index entries
+at both conflict paths; deletes sidecars on tombstone/remote-delete.
+
+Invariants:
+
+- **The base content is snapshotted into the conflict entry (`base_content`) at
+  conflict time.** Our own push later in the same sync overwrites the sidecar,
+  and resolution happens after that — the base must travel with the entry.
+  `base_version_id`/`base_content` are set only when the incoming edit
+  verifiably branched from our current version (exact base); sibling overwrites
+  and diverged parents get `null` → pick-a-side only.
+- **Never guessed:** auto-merge runs only with a verifiable exact base, and
+  `node-diff3` treats overlapping AND adjacent hunks (no unchanged separator
+  line) as conflicts → those fall through to the pick-a-side Modal. A merge is
+  never partially applied.
+- **Lineage re-parenting on resolution:** every resolution sets
+  `state.versionId = row_version_id` (the server version at conflict time) and
+  `contentHash = hash(row content)` — so the next sync pushes the kept/merged
+  content iff it differs from the server, parented off the server version:
+  other devices see a fast-forward, not a new sibling conflict.
+- **Zero-knowledge untouched:** sidecars and the index live in the plugin
+  folder (never synced, never uploaded); plaintext note content stays inside
+  the vault's own trust domain. Lineage tokens remain random UUIDs, never
+  content hashes.
+- **Merge operation holds `this.syncing`** (including while the Modal is open)
+  so its state load/save can't race a background sync; a sync flushes after
+  resolution.
+- Legacy conflict copies (created before this feature) have no index entry:
+  best-effort labels, pick-a-side only, no lineage re-parenting (next sync
+  reconciles).

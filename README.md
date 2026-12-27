@@ -42,6 +42,10 @@ store release. See `TODO.md`.
   conflict copies with sibling-overwrite detection (version lineage — the
   losing version is kept on its own device, never silently lost), rename
   detection (UUID preserved), delete propagation via tombstones
+- 🧩 **Conflict auto-merge** — the "Merge conflicts" command pairs conflict
+  copies with their base notes and 3-way merges them automatically when a
+  verifiable common base exists; overlapping edits are never guessed — they
+  get an explicit keep-left/keep-right choice with per-side origin + timestamp
 - ⚡ **Live sync** — immediate on vault changes (bursts coalesce into one
   trailing sync), catch-up on mobile foreground resume, periodic reconciliation
   (default 5 min, configurable); manual "Sync now" anytime
@@ -266,6 +270,7 @@ Watch the status bar; the notice summarizes `↑pushed ↓pulled ⚠conflicts �
 | **Force push all notes** | Re-encrypt + re-upload everything with the current key — repairs rows encrypted under a stale key; also publishes/validates the shared salt |
 | **Re-encrypt all notes** | After a passphrase change: asks for the old passphrase in a modal (never stored), decrypts, re-encrypts everything |
 | **Prune unknown server rows** | Hard-deletes rows this device's state doesn't know (orphan cleanup) — preview + confirm modal, 60s recency grace |
+| **Merge conflicts** | Pairs `X (conflict-….md)` copies with their base notes; auto-merges clean 3-way merges, asks keep-left/keep-right/skip for the rest (side origin + timestamp shown) |
 
 ---
 
@@ -281,6 +286,12 @@ Watch the status bar; the notice summarizes `↑pushed ↓pulled ⚠conflicts �
 - **Restore binding** — a device with no local state re-binds identical local
   files to existing server rows (decrypted path + content hash match) instead
   of duplicating them. **Losing `sync-state.json` is self-healing.**
+- **Conflict merging** — at conflict time the device snapshots the common-base
+  content (when both edits verifiably branched from the same version) into a
+  local, never-synced conflict index. "Merge conflicts" 3-way merges from that
+  base where clean; overlapping hunks are never guessed — you pick a side
+  explicitly. Resolved notes push as normal revisions, re-parented so other
+  devices see a fast-forward instead of a new conflict.
 
 ### Safety rails (Phase 7, all verified live)
 

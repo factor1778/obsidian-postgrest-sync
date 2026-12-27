@@ -25,6 +25,8 @@ import { SyncEngine, pruneUnknownRows, type SyncReport } from "./sync";
 import { StateStore } from "./state";
 import { BaseStore } from "./merge-bases";
 import { ConflictIndex } from "./conflicts";
+import { collectConflicts, autoMergeConflict, type ConflictScan } from "./merge-conflicts";
+import { MergeConflictsModal } from "./merge-modal";
 import { ObsidianVaultAdapter, PluginFileStorage } from "./vault-adapter";
 import { buildSetupSql } from "./setup-sql";
 
@@ -80,6 +82,12 @@ export default class PostgrestSyncPlugin extends Plugin {
       id: "prune-orphan-rows",
       name: "Prune unknown server rows (orphan cleanup)",
       callback: () => void this.runPruneOrphans(),
+    });
+
+    this.addCommand({
+      id: "merge-conflicts",
+      name: "Merge conflicts",
+      callback: () => void this.mergeConflicts(),
     });
 
     this.registerTriggers();
@@ -471,6 +479,70 @@ export default class PostgrestSyncPlugin extends Plugin {
   }
 
   /** Re-encrypt + re-upload every known note with the current key. */
+  /**
+   * "Merge conflicts": pair conflict copies with their base notes, auto-merge
+   * where a verifiable exact base exists (clean 3-way merge), and ask
+   * (per conflict, keep-left/keep-right/skip) for the rest. Resolved notes
+   * push as normal new revisions on the next sync (lineage re-parented at
+   * resolution time — other devices see a fast-forward).
+   */
+  async mergeConflicts(): Promise<void> {
+    if (this.syncing) {
+      new Notice("PostgREST Sync: a sync is running — try merging again in a moment.");
+      return;
+    }
+    // Hold the syncing flag for the whole operation (including while the modal
+    // is open): event-driven requestSync calls coalesce into the trailing
+    // flag instead of racing our state load/save. Released after the final
+    // state save, then a sync flushes everything.
+    this.syncing = true;
+    const release = (): void => {
+      this.syncing = false;
+      this.requestSync(0);
+    };
+    try {
+      const vault = new ObsidianVaultAdapter(this.app.vault);
+      const state = new StateStore(
+        new PluginFileStorage(this.app.vault.adapter, this.statePath()),
+      );
+      await state.load();
+      const conflicts = new ConflictIndex(
+        this.app.vault.adapter,
+        `${this.pluginDir()}/merge-conflicts.json`,
+      );
+      const scans = await collectConflicts(vault, conflicts);
+      if (scans.length === 0) {
+        this.syncing = false; // nothing to flush
+        new Notice("PostgREST Sync: no conflict copies found.");
+        return;
+      }
+      const deps = { vault, state, conflicts };
+      let merged = 0;
+      const unresolved: ConflictScan[] = [];
+      for (const scan of scans) {
+        if (await autoMergeConflict(deps, scan)) merged++;
+        else unresolved.push(scan);
+      }
+      if (merged > 0) await state.save();
+      if (unresolved.length === 0) {
+        release();
+        new Notice(
+          `PostgREST Sync: merged ${merged} conflict${merged === 1 ? "" : "s"} automatically — syncing.`,
+        );
+        return;
+      }
+      new MergeConflictsModal(this.app, unresolved, deps, (changed) => {
+        const flush = (): void => release();
+        if (changed) void state.save().then(flush);
+        else flush();
+      }).open();
+    } catch (e) {
+      release();
+      console.error("PostgREST Sync: merge failed:", e);
+      new Notice("PostgREST Sync: merge failed — see console for details.");
+    }
+  }
+
   async runForcePush(): Promise<void> {
     const s = this.settings;
     if (!s.baseUrl || !this.getJwtSecret() || !s.jwtRole) {

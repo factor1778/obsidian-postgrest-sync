@@ -106,7 +106,7 @@
 - [ ] Re-run the Phase 7 rail tests on mobile: guard modal rendering, state backup rotation, restore binding, prune
 - [x] Performance: initial full pull/push on device (time + memory), large-note handling, battery impact of immediate syncs + resume catch-up + interval — **battery: no impact** (test 7); PBKDF2 ~1 s; ~44-note full sync is instant
 
-## Phase 8.5 — Conflict merge mechanism (planned, not started)
+## Phase 8.5 — Conflict merge mechanism (MVP implemented — device validation pending)
 
 Goal: a "Merge conflicts" command that pairs `X (conflict-<id8>).md` copies with
 their base note `X.md` and merges them — automatically where clean, asking the
@@ -124,11 +124,38 @@ itself). Existing conflict copies have no base → pick-a-side fallback only.
 > observing real conflicts). The merge algorithm's edge cases (overlapping hunks,
 > frontmatter) are the only genuinely fiddly piece.
 
-- [ ] Detection + pairing: scan for conflict copies, pair with base note, handle edge cases (base deleted, multiple copies per base, folders)
-- [ ] Sidecar base at conflict time: both conflict paths (both-changed + sibling-overwrite) write the base content locally — **needs a small design decision first** (format/location of the sidecar)
-- [ ] Auto-merge engine: line-based 3-way merge (pure-JS diff3 library — bundle-safe for mobile, no native deps); overlapping hunks flagged for manual handling, never guessed — the fiddliest piece; test merge edge cases hard
-- [ ] Cleanup + state integration: merged note pushes as a normal new revision (lineage intact); conflict copy deleted after merge; Notice summary
-- [ ] Command palette action "Merge conflicts"
+- [x] Detection + pairing: `collectConflicts` (src/merge-conflicts.ts) scans for
+  conflict copies, pairs with base note (index `base_path`, else derived by
+  stripping the suffix), prunes vanished entries; edge cases: base deleted
+  (delete-copy/keep-copy options), multiple copies per base (one per device by
+  naming), folders (path math), legacy copies pre-index (entry=null →
+  pick-a-side only)
+- [x] Sidecar base at conflict time: `BaseStore` (src/merge-bases.ts) keeps the
+  last-synced version's content per note (`<plugin>/merge-bases/<uuid>.json`),
+  written on every version change (push/pull-adopt/forcePush), deleted on
+  tombstone/remote-delete. **Key design:** the base CONTENT is snapshotted into
+  the conflict index entry (`base_content`) at conflict time — our own push
+  later in the same sync overwrites the sidecar, so the base must travel with
+  the entry. `base_version_id`/`base_content` set only when the incoming edit
+  verifiably branched from our version; sibling overwrites and diverged parents
+  get null (pick-a-side)
+- [x] Auto-merge engine: line-based diff3 via `node-diff3` (pure JS, zero deps,
+  bundles safe for iOS — verified). NEVER GUESS: overlapping hunks AND adjacent
+  hunks (no unchanged separator line) report conflict → pick-a-side. 15 edge-case
+  tests (deletions, empty base, unicode/emoji, frontmatter, trailing newlines)
+- [x] Cleanup + state integration: merged/kept note pushes as a normal new
+  revision — state re-parented to the conflict-time row (`row_version_id`) with
+  the row's content hash, so other devices see a fast-forward (no spurious
+  sibling conflicts); conflict copy + index entry deleted; Notice summary
+- [x] Command palette action "Merge conflicts" (id `merge-conflicts`): auto-merges
+  clean ones, then a Modal (Keep left / Keep right / Skip per conflict, with
+  origin + timestamp per side; delete-copy/keep-copy when the base is missing);
+  holds the `syncing` flag during the operation so state load/save can't race a
+  background sync; flushes a sync after resolution
+- [ ] **DEVICE VALIDATION — USER**: fresh two-device conflict → auto-merge when
+  edits are in different regions; Modal pick-a-side when they overlap; legacy
+  conflict copies (pre-feature) show best-effort labels and resolve pick-a-side;
+  resolved note propagates to the other device without a conflict copy there
 - **MVP = the five items above** (auto-merge + manual fallback for overlapping hunks)
 - [ ] Interactive resolution UI: per-hunk Modal (base/ours/theirs panes; Use mine / Use theirs / Keep both) — genuinely more work (custom diff UI + mobile ergonomics). **Defer until real conflict frequency is known** — if auto-merge covers ~90% of conflicts, the diff UI may never pay for itself
 - [ ] Mobile-friendly resolution view (list-of-hunks layout for small screens)
