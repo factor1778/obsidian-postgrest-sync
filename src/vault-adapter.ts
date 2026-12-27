@@ -48,6 +48,15 @@ export class ObsidianVaultAdapter implements VaultLike {
   async exists(file: string): Promise<boolean> {
     return this.vault.getAbstractFileByPath(file) !== null;
   }
+
+  async statMtime(file: string): Promise<number | null> {
+    try {
+      const st = await this.vault.adapter.stat(file);
+      return st?.mtime ?? null;
+    } catch {
+      return null;
+    }
+  }
 }
 
 export class PluginFileStorage implements StateStorage {

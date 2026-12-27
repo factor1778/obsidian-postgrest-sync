@@ -21,6 +21,9 @@ import {
   type EncryptedBlob,
 } from "./crypto";
 import { StateStore } from "./state";
+import type { NoteState } from "./state";
+import { BaseStore } from "./merge-bases";
+import { ConflictIndex, type ConflictSide } from "./conflicts";
 
 export interface NoteRow {
   id: string;
@@ -54,12 +57,18 @@ export interface VaultLike {
   write(file: string, content: string): Promise<void>;
   delete(file: string): Promise<void>;
   exists(file: string): Promise<boolean>;
+  /** Last-modified time (epoch ms) — conflict timestamps; optional. */
+  statMtime?(file: string): Promise<number | null>;
 }
 
 export interface SyncEngineDeps {
   client: SyncApiClient;
   vault: VaultLike;
   state: StateStore;
+  /** Merge-base sidecars (Phase 8.5); optional for tests. */
+  bases?: BaseStore;
+  /** Conflict index (Phase 8.5); optional for tests. */
+  conflicts?: ConflictIndex;
   key: CryptoKey;
   deviceId: string;
   excludePrefixes: string[];
@@ -96,7 +105,7 @@ export const MASS_PUSH_THRESHOLD = 25;
  * version as a duplicate note on the next sync), never rename-matched, and
  * never tombstoned. Renaming one to a normal name promotes it to a synced note.
  */
-const CONFLICT_COPY_RE = / \(conflict-.+\)\.md$/;
+export const CONFLICT_COPY_RE = / \(conflict-.+\)\.md$/;
 
 export interface PruneClient {
   fetchAll(): Promise<NoteRow[]>;
@@ -147,6 +156,40 @@ export class SyncEngine {
     return (this.deps.now ? this.deps.now() : new Date()).toISOString();
   }
 
+  /**
+   * Record a conflict in the index (no-op when the index isn't wired).
+   * Best-effort: resolution still works pick-a-side without the index —
+   * the merge command falls back to file-based pairing + timestamps.
+   */
+  private async recordConflict(opts: {
+    row: NoteRow;
+    entry: NoteState;
+    copyPath: string;
+    left: ConflictSide;
+    right: ConflictSide;
+    baseVersionId: string | null;
+    baseContent: string | null;
+  }): Promise<void> {
+    if (!this.deps.conflicts) return;
+    try {
+      await this.deps.conflicts.set(opts.copyPath, {
+        note_uuid: opts.row.id,
+        base_path: opts.entry.path,
+        copy_path: opts.copyPath,
+        created_at: this.nowIso(),
+        left: opts.left,
+        right: opts.right,
+        row_version_id: opts.row.version_id ?? null,
+        row_updated_at: opts.row.updated_at,
+        row_rev: opts.row.rev,
+        base_version_id: opts.baseVersionId,
+        base_content: opts.baseContent,
+      });
+    } catch {
+      /* best-effort */
+    }
+  }
+
   private isExcluded(path: string): boolean {
     return this.deps.excludePrefixes.some((p) => path.startsWith(p));
   }
@@ -164,6 +207,17 @@ export class SyncEngine {
     // know whether this device started stateless (state-reset footgun detection).
     const stateEmptyAtStart = state.allNotes().length === 0;
     await state.load();
+
+    // Drop conflict-index entries whose copy file no longer exists (resolved,
+    // deleted, or renamed away by the user). Best-effort: a stale entry is
+    // harmless because the merge command re-checks files anyway.
+    if (this.deps.conflicts) {
+      try {
+        await this.deps.conflicts.prune(async (p) => await vault.exists(p));
+      } catch {
+        /* ignore */
+      }
+    }
 
     // --- scan vault ---
     const allFiles = (await vault.listFiles()).filter(
@@ -207,6 +261,7 @@ export class SyncEngine {
             report.deletedLocal++;
           }
           state.removeNote(row.id);
+          await this.deps.bases?.delete(row.id);
           continue;
         }
 
@@ -237,6 +292,7 @@ export class SyncEngine {
               serverPath: remotePath,
               versionId: row.version_id ?? null,
             });
+            await this.deps.bases?.setIfChanged(row.id, row.version_id ?? null, content);
             report.pulled++;
             continue;
           }
@@ -254,6 +310,7 @@ export class SyncEngine {
                 serverPath: remotePath,
                 versionId: row.version_id ?? null,
               });
+              await this.deps.bases?.setIfChanged(row.id, row.version_id ?? null, content);
               report.pulled++;
               report.rebound++;
               continue;
@@ -272,6 +329,7 @@ export class SyncEngine {
             serverPath: path,
             versionId: row.version_id ?? null,
           });
+          await this.deps.bases?.setIfChanged(row.id, row.version_id ?? null, content);
           report.pulled++;
           continue;
         }
@@ -301,6 +359,18 @@ export class SyncEngine {
               await vault.write(siblingPath, localInfo.content);
               writtenDuringSync.add(siblingPath);
               report.conflicts++;
+              // Sibling overwrite: our version is being replaced by an edit
+              // based on a diverged ancestor. The common ancestor is gone
+              // (row overwritten, no local history) → no merge base.
+              await this.recordConflict({
+                row,
+                entry,
+                copyPath: siblingPath,
+                left: { origin: "remote", device: row.device_id, updated_at: row.updated_at },
+                right: { origin: "local", updated_at: entry.lastSyncedUpdatedAt ?? null },
+                baseVersionId: null,
+                baseContent: null,
+              });
             }
             await vault.write(entry.path, content);
             local.set(entry.path, { content, hash: contentHash }); // keep scan fresh so push phase doesn't re-push stale content
@@ -309,6 +379,7 @@ export class SyncEngine {
             ...entry, contentHash, lastSyncedUpdatedAt: row.updated_at, rev: row.rev,
             versionId: row.version_id ?? entry.versionId ?? null,
           });
+          await this.deps.bases?.setIfChanged(row.id, row.version_id ?? null, content);
           report.pulled++;
         } else if (row.device_id === this.deps.deviceId) {
           // Row pushed by THIS device: the local file is simply newer than our
@@ -331,6 +402,37 @@ export class SyncEngine {
             ...entry, lastSyncedUpdatedAt: row.updated_at, rev: row.rev,
           });
           report.conflicts++;
+          // Both changed: the merge base is exact only when the incoming edit
+          // was based on OUR current version (both sides verifiably branched
+          // from the version stored in the base sidecar). Snapshot the base
+          // content NOW — our own push later in this same sync overwrites the
+          // sidecar, and resolution happens after that.
+          const parentAtConflict = row.parent_version_id ?? null;
+          let baseVersionId: string | null = null;
+          let baseContent: string | null = null;
+          if (parentAtConflict && parentAtConflict === entry.versionId && this.deps.bases) {
+            const stored = await this.deps.bases.get(row.id);
+            if (stored && stored.version_id === parentAtConflict) {
+              baseVersionId = parentAtConflict;
+              baseContent = stored.content;
+            }
+          }
+          const mtime = await vault.statMtime?.(entry.path);
+          await this.recordConflict({
+            row,
+            entry,
+            copyPath: conflictPath,
+            left: {
+              origin: "local",
+              updated_at:
+                mtime !== null && mtime !== undefined
+                  ? new Date(mtime).toISOString()
+                  : (entry.lastSyncedUpdatedAt ?? null),
+            },
+            right: { origin: "remote", device: row.device_id, updated_at: row.updated_at },
+            baseVersionId,
+            baseContent,
+          });
         }
       } catch (e) {
         report.errors.push(`pull ${row.id}: ${String(e)}`);
@@ -369,6 +471,7 @@ export class SyncEngine {
           report.errors.push(`softDelete ${id}: ${String(e)}`);
         }
         state.removeNote(id);
+        await this.deps.bases?.delete(id);
       }
     }
 
@@ -435,6 +538,7 @@ export class SyncEngine {
           serverPath: file,
           versionId,
         });
+        await this.deps.bases?.setIfChanged(id, versionId, info.content);
         report.pushed++;
       } catch (e) {
         report.errors.push(`push ${file}: ${String(e)}`);
@@ -475,6 +579,7 @@ export class SyncEngine {
           serverPath: entry.path,
           versionId,
         });
+        await this.deps.bases?.setIfChanged(id, versionId, info.content);
         report.pushed++;
       } catch (e) {
         report.errors.push(`push ${entry.path}: ${String(e)}`);
@@ -537,6 +642,7 @@ export class SyncEngine {
           serverPath: entry.path,
           versionId,
         });
+        await this.deps.bases?.setIfChanged(id, versionId, content);
         report.pushed++;
       } catch (e) {
         report.errors.push(`forcePush ${entry.path}: ${String(e)}`);

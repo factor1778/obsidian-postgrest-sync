@@ -30,6 +30,7 @@ function entry(copyPath: string): ConflictEntry {
     row_updated_at: "2026-08-21T11:30:00.000Z",
     row_rev: 3,
     base_version_id: "base-v",
+    base_content: "base content",
   };
 }
 

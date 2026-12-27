@@ -23,6 +23,8 @@ import {
 import { PostgrestClient, type RequestFn } from "./api";
 import { SyncEngine, pruneUnknownRows, type SyncReport } from "./sync";
 import { StateStore } from "./state";
+import { BaseStore } from "./merge-bases";
+import { ConflictIndex } from "./conflicts";
 import { ObsidianVaultAdapter, PluginFileStorage } from "./vault-adapter";
 import { buildSetupSql } from "./setup-sql";
 
@@ -89,8 +91,13 @@ export default class PostgrestSyncPlugin extends Plugin {
   }
 
   /** State file lives in the plugin folder: <vault>/.obsidian/plugins/<id>/ */
+  /** Plugin folder (always set at runtime for installed plugins). */
+  private pluginDir(): string {
+    return this.manifest.dir ?? "";
+  }
+
   private statePath(): string {
-    return `${this.manifest.dir}/${STATE_FILE}`;
+    return `${this.pluginDir()}/${STATE_FILE}`;
   }
 
   /** One-time move of the state file from the vault root (old builds). */
@@ -353,6 +360,8 @@ export default class PostgrestSyncPlugin extends Plugin {
         key,
         deviceId: s.deviceId,
         excludePrefixes: s.excludeGlobs,
+        bases: new BaseStore(this.app.vault.adapter, this.pluginDir()),
+        conflicts: new ConflictIndex(this.app.vault.adapter, `${this.pluginDir()}/merge-conflicts.json`),
         confirmMassPush: (info) =>
           new Promise((resolve) => {
             new MassPushModal(this.app, info, resolve).open();
@@ -504,6 +513,8 @@ export default class PostgrestSyncPlugin extends Plugin {
         key,
         deviceId: s.deviceId,
         excludePrefixes: s.excludeGlobs,
+        bases: new BaseStore(this.app.vault.adapter, this.pluginDir()),
+        conflicts: new ConflictIndex(this.app.vault.adapter, `${this.pluginDir()}/merge-conflicts.json`),
       });
       const report = await engine.forcePush();
       new Notice(`PostgREST Sync: force pushed ${report.pushed} note(s)${report.errors.length ? `, ${report.errors.length} error(s) — see console` : ""}.`);

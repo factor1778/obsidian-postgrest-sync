@@ -8,6 +8,9 @@ import {
   type NoteRow,
 } from "./sync";
 import { StateStore, type StateStorage } from "./state";
+import { BaseStore } from "./merge-bases";
+import { ConflictIndex } from "./conflicts";
+import type { DataAdapter } from "obsidian";
 import { deriveKey, encryptNote, decryptNote, encryptPath, decryptPath, generateSalt, sha256Hex } from "./crypto";
 
 let key: CryptoKey;
@@ -18,6 +21,7 @@ beforeAll(async () => {
 class MemoryVault implements VaultLike {
   files = new Map<string, string>();
   deleted: string[] = [];
+  mtimes = new Map<string, number>();
   async listFiles() {
     return [...this.files.keys()];
   }
@@ -34,6 +38,24 @@ class MemoryVault implements VaultLike {
   }
   async exists(file: string) {
     return this.files.has(file);
+  }
+  async statMtime(file: string): Promise<number | null> {
+    return this.mtimes.get(file) ?? null;
+  }
+}
+
+/** Minimal in-memory DataAdapter for BaseStore/ConflictIndex in tests. */
+class MemoryDataAdapter {
+  files = new Map<string, string>();
+  async read(p: string): Promise<string> {
+    if (!this.files.has(p)) throw new Error(`missing ${p}`);
+    return this.files.get(p)!;
+  }
+  async write(p: string, c: string): Promise<void> {
+    this.files.set(p, c);
+  }
+  async remove(p: string): Promise<void> {
+    if (!this.files.delete(p)) throw new Error(`missing ${p}`);
   }
 }
 
@@ -79,7 +101,7 @@ class MemoryStorage implements StateStorage {
   }
 }
 
-function makeEngine(vault: MemoryVault, api: MemoryApi, storage: MemoryStorage, opts: { exclude?: string[]; deviceId?: string; now?: () => Date } = {}) {
+function makeEngine(vault: MemoryVault, api: MemoryApi, storage: MemoryStorage, opts: { exclude?: string[]; deviceId?: string; now?: () => Date; bases?: BaseStore; conflicts?: ConflictIndex } = {}) {
   const state = new StateStore(storage);
   const engine = new SyncEngine({
     client: api,
@@ -89,6 +111,8 @@ function makeEngine(vault: MemoryVault, api: MemoryApi, storage: MemoryStorage, 
     deviceId: opts.deviceId ?? "device-a",
     excludePrefixes: opts.exclude ?? [".obsidian/", ".trash/"],
     now: opts.now ?? (() => new Date("2024-06-01T12:00:00Z")),
+    bases: opts.bases,
+    conflicts: opts.conflicts,
   });
   return { engine, state };
 }
@@ -844,5 +868,196 @@ describe("SyncEngine", () => {
     expect(report.pulled).toBe(0); // row already synced at this rev -> skipped
     expect(report.pushed).toBe(0);
     expect(vault.files.size).toBe(1);
+  });
+
+  // --- Phase 8.5: merge-base sidecars + conflict index wiring ---
+
+  it("push writes the merge-base sidecar (version + content)", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "v1");
+    const api = new MemoryApi();
+    const mem = new MemoryDataAdapter();
+    const bases = new BaseStore(mem as unknown as DataAdapter, "plugin");
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { bases });
+    await engine.sync();
+    const [id] = state.allNotes()[0];
+    const versionId = state.allNotes()[0][1].versionId!;
+    expect(await bases.get(id)).toEqual({ version_id: versionId, content: "v1" });
+  });
+
+  it("pull-adopt updates the sidecar to the new version", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "v1");
+    const api = new MemoryApi();
+    const mem = new MemoryDataAdapter();
+    const bases = new BaseStore(mem as unknown as DataAdapter, "plugin");
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { bases });
+    await engine.sync();
+    const [id] = state.allNotes()[0];
+
+    // Foreign device pushes a fast-forward version (parent == our version)
+    const row = api.rows.get(id)!;
+    const ours = row.version_id!;
+    const remote = await encryptNote(key, "remote v2");
+    row.content = remote.content;
+    row.iv = remote.iv;
+    row.device_id = "device-b";
+    row.version_id = "v2-uuid";
+    row.parent_version_id = ours;
+    row.updated_at = "2024-06-02T00:00:00Z";
+    row.rev = 2;
+
+    const report = await engine.sync();
+    expect(report.conflicts).toBe(0); // fast-forward, silent adopt
+    expect(await bases.get(id)).toEqual({ version_id: "v2-uuid", content: "remote v2" });
+  });
+
+  it("local delete (tombstone) removes the sidecar", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "v1");
+    const api = new MemoryApi();
+    const mem = new MemoryDataAdapter();
+    const bases = new BaseStore(mem as unknown as DataAdapter, "plugin");
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { bases });
+    await engine.sync();
+    const [id] = state.allNotes()[0];
+    expect(await bases.get(id)).toBeTruthy();
+
+    vault.files.delete("note.md");
+    await engine.sync();
+    expect(api.rows.get(id)!.deleted_at).toBeTruthy();
+    expect(await bases.get(id)).toBeNull();
+  });
+
+  it("remote delete removes the sidecar", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "v1");
+    const api = new MemoryApi();
+    const mem = new MemoryDataAdapter();
+    const bases = new BaseStore(mem as unknown as DataAdapter, "plugin");
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { bases });
+    await engine.sync();
+    const [id] = state.allNotes()[0];
+    expect(await bases.get(id)).toBeTruthy();
+
+    api.rows.get(id)!.deleted_at = "2024-06-02T00:00:00Z";
+    api.rows.get(id)!.updated_at = "2024-06-02T00:00:00Z";
+    const report = await engine.sync();
+    expect(report.deletedLocal).toBe(1);
+    expect(await bases.get(id)).toBeNull();
+  });
+
+  it("conflict index: both-changed with matching parent snapshots the exact merge base", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "v1");
+    const api = new MemoryApi();
+    const mem = new MemoryDataAdapter();
+    const bases = new BaseStore(mem as unknown as DataAdapter, "plugin");
+    const conflicts = new ConflictIndex(mem as unknown as DataAdapter, "plugin/merge-conflicts.json");
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { bases, conflicts, deviceId: "device-aaaaaaaaaaaa" });
+    await engine.sync(); // push v1
+    const [id] = state.allNotes()[0];
+    const ourVersion = state.allNotes()[0][1].versionId!;
+
+    // Foreign device pushes a version based on our current version
+    const row = api.rows.get(id)!;
+    const remote = await encryptNote(key, "remote version");
+    row.content = remote.content;
+    row.iv = remote.iv;
+    row.device_id = "device-b";
+    row.version_id = "v2-uuid";
+    row.parent_version_id = ourVersion;
+    row.updated_at = "2024-06-02T00:00:00Z";
+    row.rev = 2;
+
+    vault.files.set("note.md", "MY LOCAL EDIT");
+    vault.mtimes.set("note.md", Date.parse("2024-06-01T13:00:00Z"));
+    const report = await engine.sync();
+    expect(report.conflicts).toBe(1);
+
+    const index = await conflicts.all();
+    const copyPath = [...vault.files.keys()].find((f) => f.includes("conflict"))!;
+    const entry = index[copyPath];
+    expect(entry).toBeTruthy();
+    expect(entry.note_uuid).toBe(id);
+    expect(entry.base_path).toBe("note.md");
+    expect(entry.left).toEqual({ origin: "local", updated_at: "2024-06-01T13:00:00.000Z" });
+    expect(entry.right).toEqual({ origin: "remote", device: "device-b", updated_at: "2024-06-02T00:00:00Z" });
+    expect(entry.base_version_id).toBe(ourVersion);
+    // The base snapshot survives our own push later in this same sync
+    // (which overwrites the sidecar) — resolution uses the snapshot.
+    expect(entry.base_content).toBe("v1");
+    expect(entry.row_version_id).toBe("v2-uuid");
+    expect(entry.row_rev).toBe(2);
+    const sidecar = await bases.get(id);
+    expect(sidecar?.content).toBe("MY LOCAL EDIT");
+  });
+
+  it("conflict index: diverged parent -> no merge base (pick-a-side)", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "v1");
+    const api = new MemoryApi();
+    const mem = new MemoryDataAdapter();
+    const bases = new BaseStore(mem as unknown as DataAdapter, "plugin");
+    const conflicts = new ConflictIndex(mem as unknown as DataAdapter, "plugin/merge-conflicts.json");
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { bases, conflicts, deviceId: "device-aaaaaaaaaaaa" });
+    await engine.sync();
+    const [id] = state.allNotes()[0];
+
+    const row = api.rows.get(id)!;
+    const remote = await encryptNote(key, "remote version");
+    row.content = remote.content;
+    row.iv = remote.iv;
+    row.device_id = "device-b";
+    row.version_id = "v2-uuid";
+    row.parent_version_id = "some-other-version"; // ≠ our version
+    row.updated_at = "2024-06-02T00:00:00Z";
+    row.rev = 2;
+
+    vault.files.set("note.md", "MY LOCAL EDIT");
+    const report = await engine.sync();
+    expect(report.conflicts).toBe(1);
+
+    const index = await conflicts.all();
+    const copyPath = [...vault.files.keys()].find((f) => f.includes("conflict"))!;
+    expect(index[copyPath].base_version_id).toBeNull();
+    expect(index[copyPath].base_content).toBeNull();
+  });
+
+  it("conflict index: sibling overwrite records no merge base", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "v1");
+    const api = new MemoryApi();
+    const mem = new MemoryDataAdapter();
+    const bases = new BaseStore(mem as unknown as DataAdapter, "plugin");
+    const conflicts = new ConflictIndex(mem as unknown as DataAdapter, "plugin/merge-conflicts.json");
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { bases, conflicts, deviceId: "device-aaaaaaaaaaaa" });
+    await engine.sync(); // push v1 (our version)
+    const [id] = state.allNotes()[0];
+
+    // Foreign device pushes based on a DIVERGED ancestor; local unchanged
+    const row = api.rows.get(id)!;
+    const remote = await encryptNote(key, "remote version");
+    row.content = remote.content;
+    row.iv = remote.iv;
+    row.device_id = "device-b";
+    row.version_id = "v2-uuid";
+    row.parent_version_id = "diverged-ancestor";
+    row.updated_at = "2024-06-02T00:00:00Z";
+    row.rev = 2;
+
+    const report = await engine.sync();
+    expect(report.conflicts).toBe(1);
+    expect(vault.files.get("note.md")).toBe("remote version"); // adopted
+
+    const index = await conflicts.all();
+    const copyPath = [...vault.files.keys()].find((f) => f.includes("conflict"))!;
+    const entry = index[copyPath];
+    expect(entry.base_version_id).toBeNull(); // ancestor unrecoverable
+    expect(entry.base_content).toBeNull();
+    expect(entry.left).toEqual({ origin: "remote", device: "device-b", updated_at: "2024-06-02T00:00:00Z" });
+    expect(entry.right.origin).toBe("local");
+    // Sidecar tracks the adopted version
+    expect(await bases.get(id)).toEqual({ version_id: "v2-uuid", content: "remote version" });
   });
 });

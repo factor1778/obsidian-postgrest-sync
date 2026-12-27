@@ -43,6 +43,13 @@ export interface ConflictEntry {
   row_rev: number | null;
   /** Exact common ancestor version, or null (pick-a-side only). */
   base_version_id: string | null;
+  /**
+   * Snapshot of the base content, captured at conflict time (validated then:
+   * it is the content of base_version_id). Non-null ⟺ auto-merge possible —
+   * the continuous sidecar store can move on (our own push overwrites it) by
+   * the time resolution happens, so the base must travel with the entry.
+   */
+  base_content: string | null;
 }
 
 export type ConflictIndexData = Record<string, ConflictEntry>;
