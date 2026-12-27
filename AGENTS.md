@@ -41,6 +41,7 @@ Reference docs:
   - **Merge strategy (suggestion): last-writer-wins (LWW) on `updated_at`**, with conflict detection:
     - Each device has a `device_id`; row keeps `device_id` of last writer + `rev` counter.
     - If remote `updated_at` > local mtime AND local changed since last sync → **conflict**: keep both (e.g. write `note (conflicted copy).md`) or surface a merge prompt. Start with LWW + conflict copy; consider CRDT/3-way merge later.
+    - **Conflict copies are local artifacts, never synced.** Files matching ` (conflict-<id8>).md` are excluded from push, rename-matching, and tombstones (otherwise they'd be re-uploaded as duplicate notes on the next sync). Renaming one to a normal name promotes it to a synced note. Sibling-overwrite detection uses random `version_id`/`parent_version_id` lineage tokens (never content hashes — zero-knowledge safe); see migration 004.
   - Deletes: tombstones (`deleted_at`) rather than hard deletes, so deletions propagate.
   - Attachments/binary: store as separate encrypted blobs (chunking optional for large files).
 
@@ -93,6 +94,7 @@ create table notes (
 - Secrets live in Obsidian's keychain (SecretStorage), encrypted at rest — **not** in `data.json`. `data.json` holds only: URL, schema, role, interval, excludes, KDF salt, verifier ciphertext, deviceId. None of these are usable without the passphrase.
 - Keys are non-extractable CryptoKeys; nothing key-like is persisted.
 - Re-encrypt flow: KDF salt is stable across passphrase changes, so the old key can be re-derived from (old passphrase, same salt); a modal asks for the old passphrase, never stored.
+- **The KDF salt is shared via `sync_meta` and every ciphertext depends on it — no settings action may wipe or regenerate it.** "Clear passphrase" invalidates only the secret + verifier; a missing salt is adopted from the server on the next sync (`runSync` is the only writer of `kdfSalt`: adopt-server-salt or fresh-install generate). Recovery from a diverged local salt: settings → "Reset encryption salt" (confirmed; keeps sync state, which is key-independent) → next sync adopts the server salt. Found via iOS device testing (Aug 2026): the old Clear button wiped the salt and `refreshVerifier` generated a new one, silently re-keying the device.
 - Residual risk: an attacker with the unlocked user session / Obsidian process can read keychain secrets via the API (same trust model as any plugin secret storage).
 
 ## Sync safety rails (production)

@@ -3,6 +3,7 @@ import {
   ButtonComponent,
   Modal,
   Notice,
+  Platform,
   Plugin,
   PluginSettingTab,
   SecretComponent,
@@ -80,6 +81,11 @@ export default class PostgrestSyncPlugin extends Plugin {
     });
 
     this.registerTriggers();
+    this.registerForegroundSync();
+    // Cold-start catch-up: sync immediately on load. requestSync(0) runs on
+    // the leading edge; the startup vault-event burst coalesces into at most
+    // one trailing sync (runSync's finally), so it never stalls or storms.
+    if (this.settings.liveSync) this.requestSync(0);
   }
 
   /** State file lives in the plugin folder: <vault>/.obsidian/plugins/<id>/ */
@@ -130,7 +136,8 @@ export default class PostgrestSyncPlugin extends Plugin {
 
   // --- Phase 5: live sync triggers ---
 
-  private syncDebounceTimer: number | null = null;
+  private syncTimer: number | null = null; // pending delayed sync (resume)
+  private syncTrailing = false; // changes arrived during a running sync
   private syncing = false;
   private reconcileHandle: number | null = null;
 
@@ -162,24 +169,68 @@ export default class PostgrestSyncPlugin extends Plugin {
     this.lastFailureAt = 0;
   }
 
-  /** Debounced sync after vault changes (30s quiet period + failure backoff). */
-  private scheduleSync(): void {
-    if (this.syncing || !this.isConfigured()) return;
-    if (this.syncDebounceTimer !== null) window.clearTimeout(this.syncDebounceTimer);
-    const earliestNext = this.lastFailureAt + this.backoffMs();
-    const delay = Math.max(30_000, earliestNext - Date.now());
-    this.syncDebounceTimer = window.setTimeout(() => {
-      this.syncDebounceTimer = null;
+  /**
+   * Request a sync.
+   *
+   * - `delayMs = 0` (vault edits, cold start): runs immediately on the
+   *   leading edge. If a sync is already running, the request is recorded and
+   *   one trailing sync fires as soon as it finishes — so no change is ever
+   *   missed and syncs never overlap.
+   * - `delayMs > 0` (foreground resume): waits, then runs; coalesces rapid
+   *   app-switching so we don't sync on every single switch.
+   *
+   * Failure backoff delays whatever is scheduled (don't hammer a failing
+   * server). Nothing is scheduled when the plugin isn't configured.
+   */
+  private requestSync(delayMs: number): void {
+    if (!this.isConfigured()) return;
+    if (this.syncing) {
+      this.syncTrailing = true; // coalesce into one trailing sync
+      return;
+    }
+    if (this.syncTimer !== null) {
+      window.clearTimeout(this.syncTimer);
+      this.syncTimer = null;
+    }
+    const backoffWait = Math.max(0, this.lastFailureAt + this.backoffMs() - Date.now());
+    const delay = Math.max(delayMs, backoffWait);
+    const fire = (): void => {
+      this.syncTimer = null;
       void this.runSync();
-    }, delay);
+    };
+    if (delay <= 0) fire();
+    else this.syncTimer = window.setTimeout(fire, delay);
+  }
+
+  /**
+   * Mobile lifecycle: iOS/Android suspend backgrounded apps — timers and
+   * vault events don't fire while suspended, and Obsidian exposes no
+   * official foreground event. `visibilitychange` is the established signal:
+   * on resume, schedule a catch-up sync (changes made elsewhere while we
+   * were suspended). A short 10s window coalesces rapid app-switching so we
+   * don't sync on every single switch. Desktop is excluded — window switches
+   * fire the event too, and desktop cold start is covered by the load sync.
+   */
+  private registerForegroundSync(): void {
+    if (!Platform.isMobile) return;
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState !== "visible") return;
+      if (!this.settings.liveSync) return; // manual-only mode
+      this.requestSync(10_000);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    this.register(() =>
+      document.removeEventListener("visibilitychange", onVisibilityChange),
+    );
   }
 
   private registerTriggers(): void {
-    // Event-driven: any vault change schedules a debounced sync.
-    // registerEvent auto-cleans on plugin unload.
+    // Event-driven: any vault change triggers an immediate sync (requestSync
+    // coalesces bursts into at most one trailing sync). registerEvent
+    // auto-cleans on plugin unload.
     const handler = () => {
       if (!this.settings.liveSync) return; // manual-only mode
-      this.scheduleSync();
+      this.requestSync(0);
     };
     this.registerEvent(this.app.vault.on("create", handler));
     this.registerEvent(this.app.vault.on("modify", handler));
@@ -211,8 +262,25 @@ export default class PostgrestSyncPlugin extends Plugin {
     this.statusBarText.setText(text);
   }
 
+  /**
+   * Repair: clear the local KDF salt so the next sync adopts the server's
+   * salt from sync_meta. Sync state (note IDs + plaintext content hashes) is
+   * key-independent and kept — nothing is deleted.
+   */
+  resetEncryptionState(): void {
+    this.settings.kdfSalt = "";
+    this.settings.kdfVerifier = "";
+    void this.saveSettings();
+  }
+
+  /** Trigger an immediate (leading-edge) sync — used from the settings UI. */
+  syncNow(): void {
+    this.requestSync(0);
+  }
+
   /** Run one full sync cycle. Returns the report, or null if not configured. */
   async runSync(): Promise<SyncReport | null> {
+    if (this.syncing) return null; // already running; requests coalesce via requestSync
     const s = this.settings;
     if (!s.baseUrl || !this.getJwtSecret() || !s.jwtRole) {
       new Notice("PostgREST Sync: configure base URL, JWT secret and role first.");
@@ -320,6 +388,12 @@ export default class PostgrestSyncPlugin extends Plugin {
       return null;
     } finally {
       this.syncing = false;
+      // If changes arrived during this cycle, fire exactly one trailing sync
+      // so the last edit is never left unsynced. (Coalesces bursts into one.)
+      if (this.syncTrailing) {
+        this.syncTrailing = false;
+        this.requestSync(0);
+      }
     }
   }
 
@@ -671,6 +745,36 @@ class MassPushModal extends Modal {
   }
 }
 
+/** Confirmation for the salt-reset repair action. */
+class ResetSaltModal extends Modal {
+  constructor(app: App, private onConfirm: () => void) {
+    super(app);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl("h3", { text: "Reset encryption salt?" });
+    contentEl.createEl("p", {
+      text: "This clears the local KDF salt so the next sync adopts the server's salt from sync_meta. Use it when a salt mismatch was reported but this device's notes came from the server.",
+    });
+    contentEl.createEl("p", {
+      text: "Note IDs and sync state are kept; nothing is deleted. After the reset, notes decrypt with the server's salt on the next sync.",
+    });
+    const btns = contentEl.createDiv("modal-button-container");
+    btns.createEl("button", { text: "Cancel" }).onclick = () => {
+      this.close();
+    };
+    btns.createEl("button", { text: "Reset salt" }).onclick = () => {
+      this.onConfirm();
+      this.close();
+    };
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
 class OldPassphraseModal extends Modal {
   constructor(
     app: App,
@@ -949,7 +1053,10 @@ class PostgrestSyncSettingTab extends PluginSettingTab {
         b.setButtonText("Clear").onClick(() => {
           this.plugin.setSecret(s.passphraseSecretName, "");
           const st = this.plugin.settings;
-          st.kdfSalt = "";
+          // The KDF salt is shared across devices via sync_meta and every
+          // ciphertext depends on it — NEVER wipe it here. Only the verifier
+          // (derived from the passphrase) is invalidated; a missing salt is
+          // re-adopted from the server on the next sync.
           st.kdfVerifier = "";
           void this.plugin.saveSettings();
           this.display();
@@ -966,19 +1073,42 @@ class PostgrestSyncSettingTab extends PluginSettingTab {
           new Notice(status);
         }),
       );
+
+    new Setting(containerEl)
+      .setName("Reset encryption salt")
+      .setDesc(
+        "Repair action: clears the local KDF salt so the next sync adopts the server's salt from sync_meta. Use only when a salt mismatch was reported but this device's notes came from the server. Note IDs and sync state are kept — nothing is deleted.",
+      )
+      .addButton((b) =>
+        b.setButtonText("Reset salt")
+          .setWarning()
+          .onClick(() => {
+            new ResetSaltModal(this.app, () => {
+              this.plugin.resetEncryptionState();
+              this.display();
+              new Notice("PostgREST Sync: salt reset — syncing to adopt the server salt…");
+              this.plugin.syncNow();
+            }).open();
+          }),
+      );
   }
 
-  /** Regenerate salt + verifier after a passphrase change. */
+  /**
+   * Regenerate the passphrase verifier after a passphrase change.
+   *
+   * Never generates or modifies the KDF salt: it is shared across devices
+   * via sync_meta and every existing ciphertext depends on it. When the salt
+   * is missing (fresh device / after a reset) the verifier is simply left
+   * empty — runSync adopts the server salt and rebuilds the verifier.
+   */
   private async refreshVerifier(): Promise<void> {
     const s = this.plugin.settings;
     const passphrase = this.plugin.getPassphrase();
-    if (!passphrase) {
-      s.kdfSalt = "";
+    if (!passphrase || !s.kdfSalt) {
       s.kdfVerifier = "";
       await this.plugin.saveSettings();
       return;
     }
-    if (!s.kdfSalt) s.kdfSalt = generateSalt();
     const key = await deriveKey(passphrase, s.kdfSalt);
     s.kdfVerifier = await makeVerifier(key);
     await this.plugin.saveSettings();
@@ -988,7 +1118,10 @@ class PostgrestSyncSettingTab extends PluginSettingTab {
     const s = this.plugin.settings;
     const passphrase = this.plugin.getPassphrase();
     if (!passphrase) return "No passphrase set.";
-    if (!s.kdfSalt || !s.kdfVerifier) {
+    if (!s.kdfSalt) {
+      return "No encryption salt yet — run a sync first (a fresh device adopts the server salt).";
+    }
+    if (!s.kdfVerifier) {
       await this.refreshVerifier();
     }
     const ok = await verifyPassphrase(passphrase, s.kdfSalt, s.kdfVerifier);

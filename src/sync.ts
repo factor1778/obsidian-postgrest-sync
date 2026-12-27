@@ -32,6 +32,10 @@ export interface NoteRow {
   rev: number;
   updated_at: string;
   deleted_at: string | null;
+  /** Random per-version id (lineage token; never a content hash). Legacy rows: null. */
+  version_id?: string | null;
+  /** version_id this edit was based on; null on legacy rows / first pushes. */
+  parent_version_id?: string | null;
 }
 
 /** Subset of PostgrestClient the engine needs. */
@@ -85,6 +89,14 @@ const EPOCH = "1970-01-01T00:00:00Z";
 const NEW_NOTE_FOLDER = "synced";
 /** Pushing at least this many "new" files from a stateless device triggers the guard. */
 export const MASS_PUSH_THRESHOLD = 25;
+
+/**
+ * Conflict copies (`X (conflict-<id8>).md`) are LOCAL merge artifacts, not
+ * syncable notes: they are never pushed (that would re-upload the losing
+ * version as a duplicate note on the next sync), never rename-matched, and
+ * never tombstoned. Renaming one to a normal name promotes it to a synced note.
+ */
+const CONFLICT_COPY_RE = / \(conflict-.+\)\.md$/;
 
 export interface PruneClient {
   fetchAll(): Promise<NoteRow[]>;
@@ -223,6 +235,7 @@ export class SyncEngine {
               lastSyncedUpdatedAt: row.updated_at,
               rev: row.rev,
               serverPath: remotePath,
+              versionId: row.version_id ?? null,
             });
             report.pulled++;
             continue;
@@ -239,6 +252,7 @@ export class SyncEngine {
                 lastSyncedUpdatedAt: row.updated_at,
                 rev: row.rev,
                 serverPath: remotePath,
+                versionId: row.version_id ?? null,
               });
               report.pulled++;
               report.rebound++;
@@ -256,6 +270,7 @@ export class SyncEngine {
             lastSyncedUpdatedAt: row.updated_at,
             rev: row.rev,
             serverPath: path,
+            versionId: row.version_id ?? null,
           });
           report.pulled++;
           continue;
@@ -272,15 +287,40 @@ export class SyncEngine {
           // cheap and avoids rewriting the state file.
           if (row.updated_at === entry.lastSyncedUpdatedAt) continue;
           if (localInfo.content !== content) {
+            // Sibling-overwrite detection (version lineage): if the incoming
+            // edit was NOT based on our current version, our version is being
+            // REPLACED (not extended) — keep it as a conflict copy on THIS
+            // device before adopting. Fast-forwards (parent == our version)
+            // and legacy rows (no lineage) adopt silently.
+            const parentId = row.parent_version_id ?? null;
+            if (parentId && entry.versionId && parentId !== entry.versionId) {
+              const siblingPath = entry.path.replace(
+                /\.md$/,
+                ` (conflict-${this.deps.deviceId.slice(0, 8)}).md`,
+              );
+              await vault.write(siblingPath, localInfo.content);
+              writtenDuringSync.add(siblingPath);
+              report.conflicts++;
+            }
             await vault.write(entry.path, content);
             local.set(entry.path, { content, hash: contentHash }); // keep scan fresh so push phase doesn't re-push stale content
           }
           state.setNote(row.id, {
             ...entry, contentHash, lastSyncedUpdatedAt: row.updated_at, rev: row.rev,
+            versionId: row.version_id ?? entry.versionId ?? null,
           });
           report.pulled++;
+        } else if (row.device_id === this.deps.deviceId) {
+          // Row pushed by THIS device: the local file is simply newer than our
+          // last push (e.g. edited again right after — create-then-edit). Not a
+          // conflict: keep local untouched; the push phase uploads the newer
+          // content (rev+1). Only foreign-device rows can conflict.
+          continue;
         } else {
           // Both sides changed: conflict. Keep local, save remote as conflict copy.
+          // versionId is deliberately NOT updated: our content lineage is
+          // unchanged, so our next push parents off OUR version — which is
+          // what lets the OTHER device detect this as a sibling overwrite.
           const conflictPath = entry.path.replace(
             /\.md$/,
             ` (conflict-${this.deps.deviceId.slice(0, 8)}).md`,
@@ -305,7 +345,8 @@ export class SyncEngine {
       (f) =>
         !trackedPaths.has(f) &&
         !writtenDuringSync.has(f) &&
-        !deletedDuringSync.has(f),
+        !deletedDuringSync.has(f) &&
+        !CONFLICT_COPY_RE.test(f), // conflict copies are local artifacts — never synced
     );
     const consumedRenames = new Set<string>();
 
@@ -372,6 +413,8 @@ export class SyncEngine {
         const blob = await encryptNote(this.deps.key, info.content);
         const pathEnc = await encryptPath(this.deps.key, file);
         const id = crypto.randomUUID();
+        const ts = this.nowIso(); // one timestamp for row + state (idle re-pulls skip cleanly)
+        const versionId = crypto.randomUUID(); // lineage: random, never a content hash
         await client.upsert({
           id,
           content: blob.content,
@@ -379,15 +422,18 @@ export class SyncEngine {
           path_enc: pathEnc,
           device_id: this.deps.deviceId,
           rev: 1,
-          updated_at: this.nowIso(),
+          updated_at: ts,
           deleted_at: null,
+          version_id: versionId,
+          parent_version_id: null,
         });
         state.setNote(id, {
           path: file,
           contentHash: info.hash,
-          lastSyncedUpdatedAt: this.nowIso(),
+          lastSyncedUpdatedAt: ts,
           rev: 1,
           serverPath: file,
+          versionId,
         });
         report.pushed++;
       } catch (e) {
@@ -407,6 +453,8 @@ export class SyncEngine {
       try {
         const blob = await encryptNote(this.deps.key, info.content);
         const pathEnc = await encryptPath(this.deps.key, entry.path);
+        const ts = this.nowIso(); // one timestamp for row + state
+        const versionId = crypto.randomUUID();
         await client.upsert({
           id,
           content: blob.content,
@@ -414,15 +462,18 @@ export class SyncEngine {
           path_enc: pathEnc,
           device_id: this.deps.deviceId,
           rev: entry.rev + 1,
-          updated_at: this.nowIso(),
+          updated_at: ts,
           deleted_at: null,
+          version_id: versionId,
+          parent_version_id: entry.versionId ?? null,
         });
         state.setNote(id, {
           ...entry,
           contentHash: info.hash,
-          lastSyncedUpdatedAt: this.nowIso(),
+          lastSyncedUpdatedAt: ts,
           rev: entry.rev + 1,
           serverPath: entry.path,
+          versionId,
         });
         report.pushed++;
       } catch (e) {
@@ -464,6 +515,8 @@ export class SyncEngine {
         const content = await vault.read(entry.path);
         const blob = await encryptNote(this.deps.key, content);
         const pathEnc = await encryptPath(this.deps.key, entry.path);
+        const ts = this.nowIso(); // one timestamp for row + state
+        const versionId = crypto.randomUUID();
         await client.upsert({
           id,
           content: blob.content,
@@ -471,15 +524,18 @@ export class SyncEngine {
           path_enc: pathEnc,
           device_id: this.deps.deviceId,
           rev: entry.rev + 1,
-          updated_at: this.nowIso(),
+          updated_at: ts,
           deleted_at: null,
+          version_id: versionId,
+          parent_version_id: entry.versionId ?? null,
         });
         state.setNote(id, {
           ...entry,
           contentHash: await sha256Hex(content),
-          lastSyncedUpdatedAt: this.nowIso(),
+          lastSyncedUpdatedAt: ts,
           rev: entry.rev + 1,
           serverPath: entry.path,
+          versionId,
         });
         report.pushed++;
       } catch (e) {

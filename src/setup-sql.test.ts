@@ -26,6 +26,12 @@ describe("buildSetupSql", () => {
     expect(sql).not.toMatch(/^grant /m); // no active grant statements
   });
 
+  it("includes version lineage columns (migration 004 parity)", () => {
+    const sql = buildSetupSql("myschema", "myrole");
+    expect(sql).toContain("version_id  text");
+    expect(sql).toContain("parent_version_id text");
+  });
+
   it("escapes double quotes embedded in identifiers", () => {
     const sql = buildSetupSql('we"ird', 'ro"le');
     expect(sql).toContain('"we""ird".notes');

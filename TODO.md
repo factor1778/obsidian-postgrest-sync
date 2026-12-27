@@ -74,47 +74,88 @@
 
 ### Distribution & compatibility gates
 - [ ] Flip `manifest.json` `isDesktopOnly` to `false` (only after the checks below pass)
-- [ ] Verify **SecretStorage on mobile**: which Obsidian mobile version supports `SecretComponent`/`getSecret` (mobile releases lag desktop; `minAppVersion 1.11.5` is a desktop number) — if unsupported on target iOS versions, decide the fallback (warn-and-store-in-data.json regression vs. requiring a newer mobile build)
-- [ ] Audit every Obsidian API used for mobile availability: `vault.on` events, `DataAdapter` (read/write/remove/exists), `Modal`, `Notice`, `Setting` toggles, `SecretComponent`, status bar
-- [ ] Bundle portability: esbuild CJS/es2022 with no `node:` imports (verified) — re-verify per release; plugin-directory submission requirements if ever published publicly
+- [x] **SecretStorage on mobile — RESEARCHED (Aug 2026 forum thread 117793):** the API works on mobile (1.11.4+), but on some mobile versions the store is **device-wide, not vault-scoped** — two vaults on one device with the same secret name overwrite each other. Fixed by "Vault-specific Keychain" in **mobile 1.16.2**. **Decision: no namespacing** (implemented, then reverted) — secrets are device-local, so names can only collide between vaults on the *same* device running *pre-1.16.2* mobile. That's user responsibility: use distinct secret names per vault, or update Obsidian. Document this in the README's mobile section when Phase 8 lands.
+- [x] Static mobile checklist (official self-critique): **no top-level Node modules** (fs/path/electron) ✓ verified; **no regex lookbehind** (iOS <16.4 safe) ✓ verified; bundle is portable es2022 CJS ✓
+- [ ] Audit every Obsidian API used for mobile availability: `vault.on` events, `DataAdapter` (read/write/remove/exists — mobile uses `CapacitorAdapter`, same interface), `Modal`, `Notice`, `Setting` toggles, `SecretComponent`, status bar — test via desktop mobile emulation: `this.app.emulateMobile(true)` in devtools console
+- [ ] Bundle portability re-verified per release; plugin-directory submission requirements if ever published publicly
 
 ### Runtime verification on iOS (WKWebView/Capacitor)
-- [ ] WebCrypto `crypto.subtle` availability in the iOS runtime; **measure PBKDF2-310k** key derivation time on a recent iPhone (if too slow: options are fewer iterations — which forces a re-encrypt migration — or Argon2id WASM; decide with data, not guesses)
-- [ ] `requestUrl` on iOS: TLS trust — if the PostgREST endpoint uses an internal CA, iOS won't trust it by default (install a CA profile on the device, or front the endpoint with a publicly trusted cert, e.g. Cloudflare proxy)
-- [ ] Keychain-backed secrets persist across app restarts on iOS
-- [ ] UI on small screens: MassPush/Prune/OldPassphrase modals, settings tab with secret selectors, passphrase entry (keyboard quirks)
+- [x] WebCrypto `crypto.subtle` works on iPhone; **PBKDF2-310k ≈ 1s** (measured Aug 2026, device test 4) — no iteration reduction needed
+- [x] `requestUrl` TLS — endpoint uses a **valid Let's Encrypt cert** (trusted by iOS by default); no CA profile needed (the "internal CA" worry was unfounded)
+- [x] Keychain-backed secrets persist across app restarts on iOS (test 2: force-quit + reopen ✓)
+- [x] UI on small screens: readable and tappable (test 8 ✓)
 - [ ] iCloud Drive vaults: `.obsidian` inside the iCloud container; adapter reliability; interaction between iCloud's own file sync and plugin sync
 
 ### Lifecycle differences (biggest behavioral gap)
-- [ ] iOS suspends apps: **no background sync** — the reconciliation interval only runs while foregrounded. Design + document expected behavior: sync on app launch, on foreground resume, and debounced on vault events while open
-- [ ] App killed/suspended mid-sync: verify resumability (upserts are merge-duplicates and pushes are hash-based — should be idempotent; test a hard kill during a large pull/push)
+- [x] **Foreground/launch sync — implemented + device-verified:** iOS/Android suspend backgrounded apps (no background execution). Shipped: `visibilitychange` listener (mobile only) → **10s** catch-up sync on foreground resume; **immediate** sync on save/modify and cold start (leading-edge `requestSync`, bursts coalesce into one trailing sync). Device test 1 ✓ (background iOS → edit Mac → foreground → synced ~10s).
+- [x] App killed/suspended mid-sync: verified resumable (device test 3: force-quit during force-push → clean recovery; pushes idempotent).
 - [ ] Optional: cellular/data-saver awareness (pause or defer sync on metered connections)
+
+### Device test matrix (Mac ↔ iPhone, Aug 2026)
+- [x] 1. Resume sync (background iOS → edit Mac → foreground → ~10s catch-up) ✓
+- [x] 2. Force-quit + reopen: cold-start sync + keychain persistence ✓
+- [x] 3. Kill mid-force-push → clean recovery ✓
+- [x] 4. PBKDF2 ≈ 1s ✓ — *this test exposed the salt-wipe bug (Clear + refreshVerifier regenerated `kdfSalt`, diverging from the server salt). Fixed: settings UI never wipes/regenerates the salt; `runSync` is the only writer; added "Reset encryption salt" repair action (confirmed modal, keeps key-independent sync state).*
+- [x] 5. Delete propagation iOS → macOS (tombstones) ✓
+- [ ] 6. Concurrent edits from different bases — **FAIL (original): loser's version silently overwritten on the loser's device.** Root cause: the pull adopt-branch ("local unmodified → take remote") couldn't distinguish a fast-forward from a sibling overwrite. **FIX IMPLEMENTED (version lineage):** each push carries a random `version_id` + `parent_version_id` (zero-knowledge safe — random UUIDs, never content hashes); state records the version id; on pull, an incoming edit whose parent ≠ my version → my version is kept as a conflict copy on MY device before adopting. Fast-forwards + legacy rows (no lineage) adopt silently. Also fixed: own-device rows no longer create spurious conflict copies (create-then-edit bug) + single timestamp per push. **60/60 tests incl. 3 lineage scenarios. REMAINING: apply `sql/004_add_version_lineage.sql` + `NOTIFY pgrst, 'reload schema';` on the server, deploy the new build to both devices, re-run the test-6 scenario.** *Note: debouncing neither fixes nor worsens this — the race is edit-order-based, not timing-based.*
+- [ ] 7. **Overnight idle / battery — USER TO TEST AND REPORT** (status bar should stay idle; check Settings → Battery for Obsidian)
+- [x] 8. Small-screen UI ✓
 
 - [ ] On-device testing
 - [ ] iPhone test vault (iCloud or on-device) + full Mac ↔ iPhone matrix
 - [ ] Re-run the Phase 7 rail tests on mobile: guard modal rendering, state backup rotation, restore binding, prune
-- [ ] Performance: initial full pull/push on device (time + memory), large-note handling, battery impact of the 30s debounce + interval
+- [ ] Performance: initial full pull/push on device (time + memory), large-note handling, battery impact of immediate syncs + resume catch-up + interval
+
+## Phase 8.5 — Conflict merge mechanism (planned, not started)
+
+Goal: a "Merge conflicts" command that pairs `X (conflict-<id8>).md` copies with
+their base note `X.md` and merges them — automatically where clean, asking the
+user per-change where they overlap. **Core problem: a real 3-way merge needs the
+common ancestor (base), which is stored nowhere** — solution: a local sidecar
+written at conflict-creation time (plugin folder; never synced; zero-knowledge
+untouched — no content hashes or plaintext leaves the device beyond the vault
+itself). Existing conflict copies have no base → pick-a-side fallback only.
+
+- [x] **Conflict-copy lifecycle fix — DONE:** copies were being re-uploaded as duplicate notes on the next sync (untracked files). Now excluded from push / rename-matching / tombstones (`CONFLICT_COPY_RE` in sync.ts); renaming one to a normal name promotes it to a synced note.
+
+> Sizing note: no day-estimates — implementation here is minutes-to-a-session per item;
+> what actually takes calendar time is **decision points** (sidecar format, auto-merge
+> aggressiveness, promotion semantics) and **user validation loops** (device tests,
+> observing real conflicts). The merge algorithm's edge cases (overlapping hunks,
+> frontmatter) are the only genuinely fiddly piece.
+
+- [ ] Detection + pairing: scan for conflict copies, pair with base note, handle edge cases (base deleted, multiple copies per base, folders)
+- [ ] Sidecar base at conflict time: both conflict paths (both-changed + sibling-overwrite) write the base content locally — **needs a small design decision first** (format/location of the sidecar)
+- [ ] Auto-merge engine: line-based 3-way merge (pure-JS diff3 library — bundle-safe for mobile, no native deps); overlapping hunks flagged for manual handling, never guessed — the fiddliest piece; test merge edge cases hard
+- [ ] Cleanup + state integration: merged note pushes as a normal new revision (lineage intact); conflict copy deleted after merge; Notice summary
+- [ ] Command palette action "Merge conflicts"
+- **MVP = the five items above** (auto-merge + manual fallback for overlapping hunks)
+- [ ] Interactive resolution UI: per-hunk Modal (base/ours/theirs panes; Use mine / Use theirs / Keep both) — genuinely more work (custom diff UI + mobile ergonomics). **Defer until real conflict frequency is known** — if auto-merge covers ~90% of conflicts, the diff UI may never pay for itself
+- [ ] Mobile-friendly resolution view (list-of-hunks layout for small screens)
+
+Out of scope (decided): word-level diff / YAML frontmatter key-level smart merges.
 
 ## Phase 9 — Community plugins store release
 
 Goal: list **PostgREST Sync** in the official Obsidian Community directory
 (installable in-app from `community.obsidian.md`). Process verified against
 the current official docs (docs.obsidian.md/plugins/releasing +
-community-directory). Desktop-only submission is allowed — iOS (Phase 8) can
-follow via a later release.
+community-directory). **Submitting mobile-capable directly** (`isDesktopOnly:
+false` — Phase 8 iOS-verified, Aug 2026). Release flow: GitLab (source of
+truth) → push mirror → GitHub (public) — see `RELEASING.md`.
 
 ### Repository & metadata prerequisites
-- [ ] `git init` + initial commit → push to a **public GitHub repo** (Obsidian requires public source; repo is currently not version-controlled)
+- [x] Public repo — **done:** GitLab `home-lab-group/obsidian-postgrest-sync` (private, source of truth, `origin`) + push mirror → GitHub `factor1778/obsidian-postgrest-sync` (public, release channel); flow documented in `RELEASING.md`
 - [x] Add a **LICENSE** file (MIT — file added, matches package.json declaration)
-- [ ] `manifest.json`: fill `author` (currently empty) + `authorUrl` (valid URL — repo or personal site); keep `minAppVersion: 1.11.5` (accurate — SecretStorage requirement); pick starting `version` (0.1.0 vs 1.0.0)
-- [ ] `package.json`: add `repository` + `author` fields to match the manifest; `build` script already exists (the directory scanner runs `build` → `build:plugin` → `compile`, in that order)
+- [x] `manifest.json`: `author: factor1778` + `authorUrl: https://github.com/factor1778`; `minAppVersion: 1.11.5` kept (accurate — SecretStorage requirement); starting `version: 0.1.0`
+- [x] `package.json`: `author` + `repository` + `homepage` added, matching the manifest; `build` script exists (the directory scanner runs `build` → `build:plugin` → `compile`, in that order)
 - [ ] Check **id uniqueness**: search the community directory for `postgrest-sync` conflicts before submitting
-- [ ] `isDesktopOnly: true` for the first release (flip to `false` after Phase 8 — that's a manifest change needing a new release + re-review)
+- [x] `isDesktopOnly` — **decided: `false` from the first release** (mobile-capable directly; Phase 8 device-verified — no desktop-only-first detour)
 
 ### Release artifacts (what Obsidian actually installs)
 - [ ] Create GitHub release `v0.1.0` with **`main.js` and `manifest.json` as individual release assets** (NOT zipped/bundled — the PR template explicitly checks this); `styles.css` only if one exists (we have none)
 - [ ] **Build verification**: the directory rebuilds from source (`npm run build`) and compares against the released `main.js` — keep the build reproducible: committed `package-lock.json` (exists ✓), pinned esbuild/tsc versions, no timestamps/nondeterminism in the bundle
-- [ ] Add the official **GitHub Actions release workflow** (`.github/workflows/release.yml` — builds on tag push, attaches assets) so releases are never manual/error-prone; include `npm test` in CI
+- [x] **GitHub Actions release workflow added** (`.github/workflows/release.yml` — on `v*` tag: `npm ci` → `npm test` → build → attaches `main.js` + `manifest.json` as individual assets via softprops/action-gh-release); fires on GitHub when the tag propagates from the GitLab mirror
 - [ ] Source must stay readable — reviewers read the TypeScript (no obfuscation; current unminified esbuild bundle is fine)
 
 ### Submission (obsidianmd/obsidian-releases)

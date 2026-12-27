@@ -24,10 +24,10 @@ account.
 └─────────────────────────────┘          └──────────────────────────────┘
 ```
 
-**Status:** Phases 0–7 complete, verified against a real two-device setup
-(55/55 tests). Desktop (macOS) in production use — Windows/Linux should work
-(untested). Roadmap: **Phase 8** iOS/mobile, **Phase 9** community store
-release. See `TODO.md`.
+**Status:** Phases 0–8 complete — desktop (macOS) in production use and iOS
+verified on a real iPhone (61/61 tests). Windows/Linux should work (untested).
+Roadmap: **Phase 8.5** conflict merge mechanism (planned), **Phase 9** community
+store release. See `TODO.md`.
 
 ---
 
@@ -39,10 +39,12 @@ release. See `TODO.md`.
 - 🗂️ **Restore with original filenames** — paths are encrypted too (`path_enc`);
   a fresh device syncs and gets every note back at its original path/folder
 - 🔄 **Multi-device sync** — watermark-based pull, last-writer-wins merge,
-  conflict copies, rename detection (UUID preserved), delete propagation via
-  tombstones
-- ⚡ **Live sync** — event-driven (30s debounce on vault changes) + periodic
-  reconciliation (default 5 min, configurable); manual "Sync now" anytime
+  conflict copies with sibling-overwrite detection (version lineage — the
+  losing version is kept on its own device, never silently lost), rename
+  detection (UUID preserved), delete propagation via tombstones
+- ⚡ **Live sync** — immediate on vault changes (bursts coalesce into one
+  trailing sync), catch-up on mobile foreground resume, periodic reconciliation
+  (default 5 min, configurable); manual "Sync now" anytime
 - 🛡️ **Production safety rails** — mass-push confirmation guard, state backup
   rotation, restore binding (state loss self-heals), orphan-row prune,
   watermark integrity (failed pulls retry, never skip)
@@ -140,6 +142,12 @@ all of this for *your* schema/role with correct quoting. Manually, in order:
 3. **`sql/003_sync_meta.sql`** — `sync_meta` table holding the shared KDF salt
    (a salt is *not* secret — it makes the key derivation per-vault and lets
    devices agree on the encryption key).
+4. **`sql/004_add_version_lineage.sql`** — `version_id` / `parent_version_id`
+   columns (random UUID lineage tokens — never content hashes). Lets a device
+   tell a fast-forward (remote edit built on my version) from a sibling
+   overwrite (remote edit replaced my version from an older base) and keep the
+   overwritten version as a local conflict copy instead of silently losing it.
+   **Apply before deploying a plugin build that sends these columns.**
 
 Grants + schema-cache reload (required after **each** migration):
 
@@ -183,8 +191,35 @@ PostgREST should never face the internet directly:
 2. Obsidian → **Settings → Community plugins → Enable plugin** → *PostgREST Sync*
 3. Reload Obsidian if prompted
 
-> Currently desktop-only (`isDesktopOnly: true` in the manifest). Mobile/iOS
-> support is Phase 8.
+> Works on desktop **and mobile** — iOS verified on a real device (see the
+> Mobile / iOS section below).
+
+---
+
+## Mobile / iOS
+
+Verified on a real iPhone (Aug 2026): keychain secrets, WebCrypto PBKDF2
+(~1 s on device), `requestUrl` over a publicly trusted TLS cert, foreground
+resume sync, cold-start sync, force-quit resilience, delete and conflict
+propagation.
+
+**How syncing behaves on mobile:** iOS suspends backgrounded apps — there is
+no background execution. The plugin syncs while the app is open (immediately
+on vault changes), on launch, and ~10 s after returning to the foreground
+(catch-up for changes made elsewhere while suspended).
+
+**Installing on iOS:** the Files app doesn't show `.obsidian`, so either
+(a) let your vault sync carry the plugin folder (Obsidian Sync / iCloud sync
+`.obsidian` even though Files hides it), or (b) use a file manager that shows
+hidden folders (e.g. ES File Explorer, Textastic) — zip the plugin folder and
+unzip it inside `.obsidian/plugins/`. Then enable the plugin in Obsidian's
+settings. The phone's vault can start empty: the first sync restores every
+note at its original path.
+
+**Multiple vaults on one device:** on some older mobile versions (< 1.16.2)
+SecretStorage is device-wide rather than vault-scoped — two vaults using the
+same secret *name* would overwrite each other. Use distinct secret names per
+vault, or run Obsidian ≥ 1.16.2 ("Vault-specific Keychain" fix).
 
 ---
 
@@ -291,6 +326,7 @@ any secrets-storing plugin.
 | Passphrase changed | **Re-encrypt all notes** (modal asks the old passphrase) |
 | Wiped the DB | `TRUNCATE "obsidian".notes;` → **Force push all notes** from a trusted device (republishes the salt) → other devices re-sync |
 | "sync_meta table not reachable" notice | Run migration `003` + `NOTIFY pgrst, 'reload schema';` |
+| `PGRST204` "column version_id does not exist" on push | Newer plugin build against a pre-004 schema — run migration `004` + `NOTIFY pgrst, 'reload schema';` |
 
 ---
 
@@ -346,12 +382,12 @@ in `src/crypto.ts` with unit tests. A security audit is documented in
 
 ## Roadmap
 
-- **Phase 8 — iOS / Obsidian mobile**: SecretStorage-on-mobile verification,
-  WKWebView WebCrypto performance (PBKDF2 on device), no-background-execution
-  lifecycle design, on-device test matrix — see `TODO.md`
+- **Phase 8 — iOS / Obsidian mobile**: ✅ complete (device matrix passed;
+  overnight battery soak pending final sign-off) — see `TODO.md`
+- **Phase 8.5 — Conflict merge mechanism** (planned): "Merge conflicts"
+  command with automatic 3-way merge + interactive resolution — see `TODO.md`
 - **Phase 9 — Community store release**: public repo, LICENSE, GitHub release
-  assets, `obsidian-releases` submission PR — desktop-only submission can
-  proceed independently of iOS
+  assets, `obsidian-releases` submission PR (mobile-capable — iOS verified)
 
 ---
 
@@ -360,13 +396,13 @@ in `src/crypto.ts` with unit tests. A security audit is documented in
 ```bash
 npm install
 npm run build        # typecheck + esbuild → main.js
-npx vitest run       # 55/55 tests
+npx vitest run       # 61/61 tests
 ```
 
 Layout: `src/main.ts` (plugin + settings UI) · `src/sync.ts` (engine) ·
 `src/crypto.ts` (all crypto) · `src/api.ts` (PostgREST client) ·
 `src/state.ts` (local state) · `src/settings.ts` · `src/vault-adapter.ts` ·
-`sql/` (migrations 001–003). Conventions and audited security notes:
+`sql/` (migrations 001–004). Conventions and audited security notes:
 `AGENTS.md`. Phase status and backlog: `TODO.md`.
 
 ---

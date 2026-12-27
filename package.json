@@ -10,6 +10,12 @@
     "test:watch": "vitest"
   },
   "keywords": ["obsidian", "postgrest", "postgres", "sync", "backup", "encryption"],
+  "author": "factor1778",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/factor1778/obsidian-postgrest-sync.git"
+  },
+  "homepage": "https://github.com/factor1778/obsidian-postgrest-sync",
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^22.10.0",

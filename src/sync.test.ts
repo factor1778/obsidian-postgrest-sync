@@ -8,7 +8,7 @@ import {
   type NoteRow,
 } from "./sync";
 import { StateStore, type StateStorage } from "./state";
-import { deriveKey, encryptNote, decryptNote, encryptPath, decryptPath, generateSalt } from "./crypto";
+import { deriveKey, encryptNote, decryptNote, encryptPath, decryptPath, generateSalt, sha256Hex } from "./crypto";
 
 let key: CryptoKey;
 beforeAll(async () => {
@@ -79,7 +79,7 @@ class MemoryStorage implements StateStorage {
   }
 }
 
-function makeEngine(vault: MemoryVault, api: MemoryApi, storage: MemoryStorage, opts: { exclude?: string[]; deviceId?: string } = {}) {
+function makeEngine(vault: MemoryVault, api: MemoryApi, storage: MemoryStorage, opts: { exclude?: string[]; deviceId?: string; now?: () => Date } = {}) {
   const state = new StateStore(storage);
   const engine = new SyncEngine({
     client: api,
@@ -88,7 +88,7 @@ function makeEngine(vault: MemoryVault, api: MemoryApi, storage: MemoryStorage, 
     key,
     deviceId: opts.deviceId ?? "device-a",
     excludePrefixes: opts.exclude ?? [".obsidian/", ".trash/"],
-    now: () => new Date("2024-06-01T12:00:00Z"),
+    now: opts.now ?? (() => new Date("2024-06-01T12:00:00Z")),
   });
   return { engine, state };
 }
@@ -193,6 +193,7 @@ describe("SyncEngine", () => {
     api.rows.get(id)!.content = newer.content;
     api.rows.get(id)!.iv = newer.iv;
     api.rows.get(id)!.updated_at = "2024-06-02T00:00:00Z";
+    api.rows.get(id)!.device_id = "device-b"; // a FOREIGN device pushed this version
 
     vault.files.set("shared.md", "MY LOCAL EDIT"); // diverged locally
 
@@ -205,6 +206,160 @@ describe("SyncEngine", () => {
     expect(vault.files.get(conflictFile!)).toBe("remote version");
     // LWW: local edit gets pushed afterwards
     expect(report.pushed).toBe(1);
+  });
+
+  it("own-device row + newer local edit -> NO conflict copy; local push wins", async () => {
+    // Regression: create-then-edit on one device produced a spurious conflict
+    // copy, because the device's own earlier row looked like a "remote change".
+    let t = Date.parse("2024-06-01T12:00:00Z");
+    const now = (): Date => new Date((t += 1000)); // advance 1s per call
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "v1");
+    const api = new MemoryApi();
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { now });
+
+    await engine.sync(); // push v1 (row device_id = device-a)
+
+    vault.files.set("note.md", "v2"); // edited again right after the push
+    const report = await engine.sync();
+
+    expect(report.conflicts).toBe(0);
+    expect([...vault.files.keys()].some((f) => f.includes("conflict"))).toBe(false);
+    expect(report.pushed).toBe(1);
+    const [id, entry] = state.allNotes()[0];
+    const row = api.rows.get(id)!;
+    expect(row.device_id).toBe("device-a");
+    expect(row.rev).toBe(2);
+    expect(await decryptNote(key, { content: row.content, iv: row.iv })).toBe("v2");
+    expect(entry.contentHash).toBe(await sha256Hex("v2"));
+    // idle re-pull of the own row must skip cleanly (row.updated_at === lastSyncedUpdatedAt)
+    const report2 = await engine.sync();
+    expect(report2.pulled).toBe(0);
+    expect(report2.pushed).toBe(0);
+  });
+
+  it("conflict copies are never pushed; renaming one promotes it", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("shared.md", "original");
+    const api = new MemoryApi();
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { deviceId: "device-aaaaaaaaaaaa" });
+    await engine.sync(); // push original
+
+    const [id] = state.allNotes()[0];
+    const newer = await encryptNote(key, "remote version");
+    api.rows.get(id)!.content = newer.content;
+    api.rows.get(id)!.iv = newer.iv;
+    api.rows.get(id)!.updated_at = "2024-06-02T00:00:00Z";
+    api.rows.get(id)!.device_id = "device-b"; // foreign device pushed this version
+
+    vault.files.set("shared.md", "MY LOCAL EDIT"); // diverged locally
+    await engine.sync(); // conflict copy created (local kept + pushed)
+    const conflictFile = [...vault.files.keys()].find((f) => f.includes("conflict"));
+    expect(conflictFile).toBeTruthy();
+
+    // Next sync: the conflict copy must NOT be uploaded as a new note.
+    const report = await engine.sync();
+    expect(report.pushed).toBe(0);
+    expect(api.rows.size).toBe(1);
+    expect(vault.files.has(conflictFile!)).toBe(true); // kept locally as an artifact
+
+    // Renaming it to a normal name promotes it to a synced note.
+    vault.files.set("kept.md", vault.files.get(conflictFile!)!);
+    vault.files.delete(conflictFile!);
+    const report2 = await engine.sync();
+    expect(report2.pushed).toBe(1);
+    expect(api.rows.size).toBe(2);
+  });
+
+  it("sibling overwrite -> conflict copy on the adopting device (version lineage)", async () => {
+    // Shared server, two devices, separate states. Base is synced everywhere;
+    // A edits to "a version" and syncs; B edits from the BASE (never pulled
+    // A's version) and syncs; A then syncs: the incoming edit is NOT based on
+    // A's version -> A keeps its version as a conflict copy instead of losing it.
+    let t = Date.parse("2024-06-01T12:00:00Z");
+    const now = (): Date => new Date((t += 1000));
+    const api = new MemoryApi();
+
+    const vaultA = new MemoryVault();
+    vaultA.files.set("note.md", "base");
+    const { engine: engineA } = makeEngine(vaultA, api, new MemoryStorage(), { deviceId: "device-a", now });
+    await engineA.sync(); // push base
+
+    const vaultB = new MemoryVault();
+    vaultB.files.set("note.md", "base");
+    const { engine: engineB } = makeEngine(vaultB, api, new MemoryStorage(), { deviceId: "device-b", now });
+    await engineB.sync(); // B adopts base (rebound — identical content)
+
+    vaultA.files.set("note.md", "a version");
+    await engineA.sync(); // A pushes "a version" (parent = base's version)
+
+    vaultB.files.set("note.md", "b version"); // B edits from the BASE, unaware of A
+    await engineB.sync(); // B: conflict copy of A's version + pushes "b version" (parent = base's version)
+
+    const report = await engineA.sync(); // A pulls B's version: sibling overwrite
+
+    expect(report.conflicts).toBe(1);
+    expect(vaultA.files.get("note.md")).toBe("b version"); // winner adopted
+    const conflictFile = [...vaultA.files.keys()].find((f) => f.includes("conflict"));
+    expect(conflictFile).toBeTruthy();
+    expect(vaultA.files.get(conflictFile!)).toBe("a version"); // A's version preserved
+  });
+
+  it("fast-forward (remote built on my version) -> silent adopt, no conflict copy", async () => {
+    let t = Date.parse("2024-06-01T12:00:00Z");
+    const now = (): Date => new Date((t += 1000));
+    const api = new MemoryApi();
+
+    const vaultA = new MemoryVault();
+    vaultA.files.set("note.md", "base");
+    const { engine: engineA } = makeEngine(vaultA, api, new MemoryStorage(), { deviceId: "device-a", now });
+    await engineA.sync(); // push base
+
+    const vaultB = new MemoryVault();
+    vaultB.files.set("note.md", "base");
+    const { engine: engineB } = makeEngine(vaultB, api, new MemoryStorage(), { deviceId: "device-b", now });
+    await engineB.sync(); // B adopts base
+
+    vaultA.files.set("note.md", "a version");
+    await engineA.sync(); // A pushes "a version" (parent = base)
+
+    await engineB.sync(); // B pulls "a version": parent == B's version -> fast-forward
+    expect(vaultB.files.get("note.md")).toBe("a version");
+    expect([...vaultB.files.keys()].some((f) => f.includes("conflict"))).toBe(false);
+
+    vaultB.files.set("note.md", "b version"); // B edits ON TOP of A's version
+    await engineB.sync(); // B pushes (parent = A's version)
+
+    const report = await engineA.sync(); // A pulls: parent == A's version -> silent adopt
+    expect(report.conflicts).toBe(0);
+    expect(vaultA.files.get("note.md")).toBe("b version");
+    expect([...vaultA.files.keys()].some((f) => f.includes("conflict"))).toBe(false);
+  });
+
+  it("legacy row without lineage -> silent adopt (no false conflict)", async () => {
+    let t = Date.parse("2024-06-01T12:00:00Z");
+    const now = (): Date => new Date((t += 1000));
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "base");
+    const api = new MemoryApi();
+    const { engine } = makeEngine(vault, api, new MemoryStorage(), { now });
+    await engine.sync(); // push base
+
+    const [id] = [...api.rows.keys()];
+    const row = api.rows.get(id)!;
+    // Simulate a pre-migration row: no lineage, content changed server-side.
+    const remote = await encryptNote(key, "remote legacy edit");
+    row.content = remote.content;
+    row.iv = remote.iv;
+    row.version_id = null;
+    row.parent_version_id = null;
+    row.updated_at = "2024-06-02T00:00:00Z";
+    row.device_id = "device-b";
+
+    const report = await engine.sync(); // local unmodified -> adopt
+    expect(report.conflicts).toBe(0);
+    expect(vault.files.get("note.md")).toBe("remote legacy edit");
+    expect([...vault.files.keys()].some((f) => f.includes("conflict"))).toBe(false);
   });
 
   it("pushes local modifications with incremented rev", async () => {

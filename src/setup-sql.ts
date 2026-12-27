@@ -1,7 +1,7 @@
 // Setup SQL template for the notes table.
 // Schema and role come from plugin settings; identifiers are always
 // double-quoted so dashes/dots/upper-case in names work (e.g. "my-schema",
-// "obsidian-mbazaraa"). Mirrors sql/001_init.sql (kept in sync).
+// "obsidian-mbazaraa"). Mirrors sql/001_init.sql + sql/004 (kept in sync).
 
 /** Quote a SQL identifier (escape embedded double quotes by doubling). */
 function quoteIdent(ident: string): string {
@@ -22,7 +22,9 @@ create table if not exists __SCHEMA__.notes (
   device_id   text not null,
   rev         bigint not null default 1,
   updated_at  timestamptz not null default now(),
-  deleted_at  timestamptz
+  deleted_at  timestamptz,
+  version_id  text,                                       -- random per-version id (lineage; never a content hash)
+  parent_version_id text                                 -- version_id this edit was based on (sibling-overwrite detection)
 );
 
 -- Keep updated_at fresh on every update (plugin also sends it explicitly; safety net).

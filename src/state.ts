@@ -12,6 +12,13 @@ export interface NoteState {
   rev: number;
   /** The path as last pushed/pulled to/from the server (drives path_enc sync + backfill). */
   serverPath?: string;
+  /**
+   * Random version id of our current content version (lineage token, never a
+   * content hash — zero-knowledge safe). On pull, a row whose
+   * parent_version_id differs from this means the remote edit REPLACED our
+   * version (sibling overwrite) instead of building on it.
+   */
+  versionId?: string | null;
 }
 
 export interface SyncStateData {
