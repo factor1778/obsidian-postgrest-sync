@@ -15,11 +15,11 @@ account.
 │                             │          │                              │
 │  note.md ──► encrypt ──┐    │  HTTPS   │  ┌────────────────────────┐  │
 │  (AES-256-GCM, your    ├────┼─────────►┼─►│ notes                  │  │
-│   passphrase-derived    │    │  + JWT   │  │ ciphertext · iv ·      │  │
-│   key)                  │    │          │  │ path_enc · rev · ts    │  │
-│  path ──► encrypt ──────┘    │          │  └────────────────────────┘  │
-│  passphrase → OS keychain    │          │  ┌────────────────────────┐  │
-│  JWT minted locally (HS256)  │          │  │ sync_meta (KDF salt)   │  │
+│   passphrase-derived   │    │  + JWT   │  │ ciphertext · iv ·      │  │
+│   key)                 │    │          │  │ path_enc · rev · ts    │  │
+│  path ──► encrypt ─────┘    │          │  └────────────────────────┘  │
+│  passphrase → OS keychain   │          │  ┌────────────────────────┐  │
+│  JWT minted locally (HS256) │          │  │ sync_meta (KDF salt)   │  │
 │                             │          │  └────────────────────────┘  │
 └─────────────────────────────┘          └──────────────────────────────┘
 ```
