@@ -14,21 +14,58 @@ is what the GitHub repo provides.
 
 ## Cutting a release
 
-1. Bump `version` in **both** `manifest.json` and `package.json`.
-2. User-facing changes? Update the README (and document any new
+Releases are **tag-driven**. The `gbumptag` shell function (maintainer's shell
+profile; full source in the appendix below) bumps the patch version from the
+latest tag, syncs `manifest.json`, commits the sync, and tags **that commit** —
+so the tag and the manifest can never disagree (the store bot requires
+`manifest.version` == the release tag).
+
+1. **Keep the tree green:** `npm run build && npx vitest run`.
+   User-facing changes? Update the README first (and document any new
    `sql/NNN_*.sql` migration in the README's setup section).
-3. `npm run build && npx vitest run` — keep it green (the release workflow
-   re-runs both).
-4. Commit + `git push origin main` (GitLab) → verify the commit lands on
-   GitHub (mirror).
-5. Tag + push: `git tag vX.Y.Z && git push origin vX.Y.Z` — the tag
-   propagates via the mirror.
-6. The GitHub **Release** workflow (`.github/workflows/release.yml`) runs
-   tests + build and attaches `main.js` + `manifest.json` as individual
-   assets to the GitHub release `vX.Y.Z`. **Verify the assets exist** — the
-   store bot requires individual files, not a zip.
-7. Sanity: download the release's `manifest.json` — its `version` must match
-   the tag.
+2. **Bump + tag (one command):** `gbumptag manifest.json version` — it
+   - computes the next version (patch bump from the latest tag, e.g.
+     `v0.2.3` → `v0.2.4`),
+   - writes it into `manifest.json` and commits it
+     (`bump manifest.json to vX.Y.Z`),
+   - creates the annotated tag `vX.Y.Z` **on that commit**,
+   - prints the exact push command.
+
+   Generic form: `gbumptag <file> <field> [value]` — `.json` / `.yaml` /
+   `.yml`; the optional third argument overrides the written value (default:
+   the new tag's version). Called with no arguments it only creates the tag
+   (original behavior). Refuses to run on a dirty working tree.
+3. **Push branch + tag:** `git push origin main vX.Y.Z` (GitLab). The mirror
+   propagates both to GitHub.
+4. **Wait ~1–2 min.** The GitHub **Release** workflow
+   (`.github/workflows/release.yml`) fires on the tag: runs tests + build and
+   attaches `main.js` + `manifest.json` as **individual** assets to the GitHub
+   release `vX.Y.Z`. The store bot requires individual files, not a zip.
+5. **Verify the release:**
+   - Release exists with both assets:
+     <https://github.com/factor1778/obsidian-postgrest-sync/releases>
+   - Released manifest matches the tag:
+     ```sh
+     curl -sL https://github.com/factor1778/obsidian-postgrest-sync/releases/download/vX.Y.Z/manifest.json | grep version
+     ```
+
+## Rules & hard-won gotchas
+
+- **Never push to GitHub directly.** The mirror is one-way (GitLab → GitHub);
+  a direct GitHub commit diverges `main` and silently breaks *all* future
+  mirror syncs (happened once: a web-UI README edit blocked the mirror until
+  the histories were reconciled).
+- **A tag must never point at a commit whose manifest disagrees with it.**
+  `gbumptag manifest.json version` guarantees this. If a mismatch ever shows
+  up, fix it at the source (new commit + new tag) — don't rewrite pushed tags.
+- **Deleting a bad tag:** delete on GitLab first
+  (`git push origin :refs/tags/vX.Y.Z`) + locally (`git tag -d vX.Y.Z`),
+  *then* the GitHub release and tag via the UI — otherwise the mirror
+  resurrects the GitLab tag.
+- **If Actions didn't fire**, check the tag actually reached GitHub:
+  ```sh
+  git ls-remote https://github.com/factor1778/obsidian-postgrest-sync.git "refs/tags/vX.Y.Z"
+  ```
 
 ## One-time community store submission
 
@@ -41,5 +78,69 @@ manifest / releases / source / build. The plugin is submitted
 ## Updates after acceptance
 
 Only the initial submission goes through review; later releases are picked up
-automatically: bump versions → tag → CI attaches the new assets. If
-`minAppVersion` ever changes, the `community-plugins.json` entry needs a PR.
+automatically: `gbumptag manifest.json version` → push → CI attaches the new
+assets. If `minAppVersion` ever changes, the `community-plugins.json` entry
+needs a PR.
+
+## Appendix: the `gbumptag` function
+
+Paste into your shell profile (zsh/bash; macOS `sed`):
+
+```zsh
+gbumptag() {
+    local latest new_tag version major minor patch file field value branch
+    latest=$(git tag --sort=-v:refname | head -1)
+    if [[ -z "$latest" ]]; then
+      new_tag="v1.0.0"
+    else
+      version="${latest#v}"
+      IFS='.' read -r major minor patch <<< "$version"
+      patch=$((patch + 1))
+      new_tag="v${major}.${minor}.${patch}"
+    fi
+    file="${1:-}"
+    field="${2:-}"
+    value="${3:-${new_tag#v}}"   # default: the new tag's version
+
+    if [[ -n "$file" && -z "$field" ]]; then
+      echo "usage: gbumptag [file field [value]]   e.g. gbumptag manifest.json version" >&2
+      return 1
+    fi
+    if [[ -n "$file" && ! -f "$file" ]]; then
+      echo "gbumptag: $file not found" >&2
+      return 1
+    fi
+    if ! git diff --quiet || ! git diff --cached --quiet; then
+      echo "gbumptag: working tree not clean — commit or stash first" >&2
+      return 1
+    fi
+
+    if [[ -n "$file" ]]; then
+      case "$file" in
+        *.json)
+          local esc_value="${value//&/\\&}"
+          sed -i '' -E "s/(\"${field}\"[[:space:]]*:[[:space:]]*\")[^\"]*/\1${esc_value}/" "$file"
+          ;;
+        *.yaml|*.yml)
+          sed -i '' -E "s/^(${field}:[[:space:]]*).*/\1${value}/" "$file"
+          ;;
+        *)
+          echo "gbumptag: unsupported file type '$file' (expected .json/.yaml/.yml)" >&2
+          return 1
+          ;;
+      esac
+      if git diff --quiet -- "$file"; then
+        echo "gbumptag: field '$field' not found in $file — nothing updated" >&2
+        return 1
+      fi
+      git add "$file"
+      git commit -q -m "bump ${file} to ${new_tag}"
+      echo "Updated $file ($field -> $value), committed."
+    fi
+
+    git tag -a "$new_tag" -m "$new_tag"
+    branch=$(git branch --show-current)
+    echo "Latest: $latest -> New: $new_tag"
+    [[ -n "$branch" ]] && echo "Push with: git push origin ${branch} ${new_tag}"
+}
+```
