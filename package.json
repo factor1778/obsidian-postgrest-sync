@@ -1,6 +1,6 @@
 {
   "name": "postgrest-sync",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "description": "Backup and sync your Obsidian vault to PostgreSQL via PostgREST with zero-knowledge client-side encryption.",
   "main": "main.js",
   "scripts": {
