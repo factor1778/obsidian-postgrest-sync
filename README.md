@@ -428,3 +428,4 @@ Layout: `src/main.ts` (plugin + settings UI) · `src/sync.ts` (engine) ·
 ## License
 
 MIT — see `LICENSE`.
+
