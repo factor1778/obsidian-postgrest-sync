@@ -714,9 +714,11 @@ describe("SyncEngine", () => {
     expect(storage.backup).toBeNull(); // nothing to rotate yet
     s.setNote("b", { path: "b.md", contentHash: "h2", lastSyncedUpdatedAt: "2024-01-02T00:00:00Z", rev: 1 });
     await s.save();
-    const backup = JSON.parse(storage.backup!);
-    expect(backup.notes.a).toBeTruthy();
-    expect(backup.notes.b).toBeUndefined();
+    const backup = JSON.parse(storage.backup!) as {
+      notes?: Record<string, unknown>;
+    };
+    expect(backup.notes?.a).toBeTruthy();
+    expect(backup.notes?.b).toBeUndefined();
   });
 
   it("state: load falls back to the backup when the main file is missing", async () => {

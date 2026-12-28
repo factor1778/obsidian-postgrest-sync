@@ -139,7 +139,12 @@ export default class PostgrestSyncPlugin extends Plugin {
 
   getCustomHeaders(): Record<string, string> {
     try {
-      return JSON.parse(this.app.secretStorage?.getSecret(this.settings.headersSecretName) ?? "{}");
+      const parsed: unknown = JSON.parse(
+        this.app.secretStorage?.getSecret(this.settings.headersSecretName) ?? "{}",
+      );
+      return parsed && typeof parsed === "object"
+        ? (parsed as Record<string, string>)
+        : {};
     } catch {
       return {};
     }
@@ -363,7 +368,7 @@ export default class PostgrestSyncPlugin extends Plugin {
       }
       const engine = new SyncEngine({
         client,
-        vault: new ObsidianVaultAdapter(this.app.vault),
+        vault: new ObsidianVaultAdapter(this.app.vault, this.app.fileManager),
         state,
         key,
         deviceId: s.deviceId,
@@ -502,7 +507,7 @@ export default class PostgrestSyncPlugin extends Plugin {
       this.requestSync(0);
     };
     try {
-      const vault = new ObsidianVaultAdapter(this.app.vault);
+      const vault = new ObsidianVaultAdapter(this.app.vault, this.app.fileManager);
       const state = new StateStore(
         new PluginFileStorage(this.app.vault.adapter, this.statePath()),
       );
@@ -581,7 +586,7 @@ export default class PostgrestSyncPlugin extends Plugin {
       const key = await deriveKey(this.getPassphrase(), s.kdfSalt);
       const engine = new SyncEngine({
         client,
-        vault: new ObsidianVaultAdapter(this.app.vault),
+        vault: new ObsidianVaultAdapter(this.app.vault, this.app.fileManager),
         state,
         key,
         deviceId: s.deviceId,
@@ -709,7 +714,18 @@ export default class PostgrestSyncPlugin extends Plugin {
         await this.saveData(raw);
       }
     }
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const loaded: unknown = await this.loadData();
+    this.settings = Object.assign(
+      {},
+      DEFAULT_SETTINGS,
+      loaded && typeof loaded === "object" ? loaded : {},
+    );
+    // The config folder is not necessarily ".obsidian" (Vault#configDir):
+    // make sure it is excluded so plugin internals never sync.
+    const cfgDir = `${this.app.vault.configDir}/`;
+    if (!this.settings.excludeGlobs.includes(cfgDir)) {
+      this.settings.excludeGlobs = [cfgDir, ...this.settings.excludeGlobs];
+    }
   }
 
   async saveSettings(): Promise<void> {
@@ -737,8 +753,6 @@ class SetupSqlModal extends Modal {
       attr: { readonly: "true", rows: "22", spellcheck: "false" },
     });
     area.value = this.sql;
-    area.style.width = "100%";
-    area.style.fontFamily = "var(--font-monospace)";
     new ButtonComponent(contentEl)
       .setButtonText("Copy to clipboard")
       .setCta()
@@ -905,7 +919,8 @@ class PostgrestSyncSettingTab extends PluginSettingTab {
     const s = this.plugin.settings;
     const save = () => this.plugin.saveSettings();
 
-    containerEl.createEl("h2", { text: "PostgREST Sync" });
+    // No tab heading here: the settings tab is already titled "PostgREST Sync"
+    // (and headings must not repeat the plugin name).
     containerEl.createEl("p", {
       text: "🔐 Secrets (passphrase, JWT secret, custom headers) are stored in Obsidian's keychain (Settings → Keychain), encrypted at rest. They never appear in data.json.",
     });
@@ -1059,6 +1074,8 @@ class PostgrestSyncSettingTab extends PluginSettingTab {
           .addButton((b) =>
             b
               .setButtonText("✕")
+              // setWarning, not setDestructive: the latter requires Obsidian 1.13+;
+              // minAppVersion is 1.11.5. (The deprecation warning is accepted.)
               .setWarning()
               .onClick(() => {
                 headerList.splice(i, 1);
@@ -1115,7 +1132,7 @@ class PostgrestSyncSettingTab extends PluginSettingTab {
           }),
       );
 
-    containerEl.createEl("h2", { text: "Encryption" });
+    new Setting(containerEl).setName("Encryption").setHeading();
 
     // Passphrase — SecretComponent is a secret SELECTOR (settings store the NAME).
     new Setting(containerEl)
@@ -1165,6 +1182,8 @@ class PostgrestSyncSettingTab extends PluginSettingTab {
       )
       .addButton((b) =>
         b.setButtonText("Reset salt")
+          // setWarning, not setDestructive: the latter requires Obsidian 1.13+;
+          // minAppVersion is 1.11.5. (The deprecation warning is accepted.)
           .setWarning()
           .onClick(() => {
             new ResetSaltModal(this.app, () => {

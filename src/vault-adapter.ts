@@ -1,11 +1,14 @@
 // Adapters connecting the sync engine to Obsidian APIs.
 
-import { TFile, Vault, type DataAdapter } from "obsidian";
+import { TFile, Vault, type DataAdapter, type FileManager } from "obsidian";
 import type { VaultLike } from "./sync";
 import type { StateStorage } from "./state";
 
 export class ObsidianVaultAdapter implements VaultLike {
-  constructor(private vault: Vault) {}
+  constructor(
+    private vault: Vault,
+    private fileManager: FileManager,
+  ) {}
 
   async listFiles(): Promise<string[]> {
     return this.vault.getFiles().map((f) => f.path);
@@ -39,9 +42,9 @@ export class ObsidianVaultAdapter implements VaultLike {
   async delete(file: string): Promise<void> {
     const abstract = this.vault.getAbstractFileByPath(file);
     if (abstract instanceof TFile) {
-      // Move to trash by default is safer, but sync deletes should be real deletes
-      // to avoid .trash churn; Obsidian deletes are reversible via the OS anyway.
-      await this.vault.delete(abstract);
+      // Respect the user's deletion preference (move to .trash or delete
+      // permanently) — FileManager.trashFile is the Obsidian-sanctioned path.
+      await this.fileManager.trashFile(abstract);
     }
   }
 

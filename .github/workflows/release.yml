@@ -5,8 +5,8 @@ name: Release
 # requires the release tag to equal manifest.version EXACTLY (no `v` prefix),
 # so the trigger matches plain semver tags and the first step rejects
 # v-prefixed ones. Runs the test suite, builds the plugin, and attaches the
-# store-required assets (main.js + manifest.json as INDIVIDUAL files — the
-# obsidian-releases bot checks this) to the release.
+# store-required assets (main.js + manifest.json + styles.css as INDIVIDUAL
+# files — the obsidian-releases bot checks this) to the release.
 
 on:
   push:
@@ -44,4 +44,5 @@ jobs:
           files: |
             main.js
             manifest.json
+            styles.css
           fail_on_unmatched_files: true

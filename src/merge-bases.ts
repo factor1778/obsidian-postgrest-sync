@@ -49,13 +49,12 @@ export class BaseStore {
   async get(uuid: string): Promise<MergeBase | null> {
     try {
       const raw = await this.adapter.read(this.path(uuid));
-      const parsed = JSON.parse(raw);
-      if (
-        parsed &&
-        typeof parsed.version_id === "string" &&
-        typeof parsed.content === "string"
-      ) {
-        return { version_id: parsed.version_id, content: parsed.content };
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        const p = parsed as { version_id?: unknown; content?: unknown };
+        if (typeof p.version_id === "string" && typeof p.content === "string") {
+          return { version_id: p.version_id, content: p.content };
+        }
       }
       return null;
     } catch {

@@ -86,6 +86,12 @@ create table notes (
 - Keep all crypto in one isolated module (`src/crypto.ts`) with unit tests.
 - All PostgREST access behind a single `src/api.ts` client (base URL, JWT, custom headers).
 - Never log plaintext note content, passphrases, or keys.
+- **Lint before every release:** `npm run lint` (eslint + `eslint-plugin-obsidianmd` —
+  the same rule set the Community directory's automated review runs) must be
+  **error-free**. Warnings are accepted only with an inline justification
+  (e.g. APIs newer than `minAppVersion`). UI styling lives in `styles.css`
+  (Obsidian auto-loads it; the release must ship it) — never inject `<style>`
+  elements or assign `element.style.*`.
 
 ## Security notes (audited)
 

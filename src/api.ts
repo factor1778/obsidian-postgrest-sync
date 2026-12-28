@@ -20,8 +20,9 @@ export interface ClientOptions {
   jwtRole: string;
   customHeaders: Record<string, string>;
   deviceId: string;
-  /** Injectable fetch-like function (defaults to global fetch; tests mock this). */
-  fetchFn?: RequestFn;
+  /** Injectable fetch-like function — required. The Obsidian runtime passes a
+   * requestUrl-based transport (main.ts); tests inject mocks. */
+  fetchFn: RequestFn;
   /** Token lifetime in seconds (default 3600). */
   tokenTtlSeconds?: number;
 }
@@ -56,15 +57,6 @@ function b64urlFromString(s: string): string {
   return b64url(new TextEncoder().encode(s));
 }
 
-const defaultFetch: RequestFn = async (url, init) => {
-  const res = await fetch(url, init);
-  const headers: Record<string, string> = {};
-  res.headers.forEach((value, key) => {
-    headers[key.toLowerCase()] = value;
-  });
-  return { status: res.status, body: await res.text(), headers };
-};
-
 export class PostgrestClient {
   private opts: Required<Pick<ClientOptions, "baseUrl" | "jwtSecret" | "jwtRole" | "customHeaders" | "deviceId">> & {
     fetchFn: RequestFn;
@@ -82,7 +74,7 @@ export class PostgrestClient {
       jwtRole: opts.jwtRole,
       customHeaders: opts.customHeaders,
       deviceId: opts.deviceId,
-      fetchFn: opts.fetchFn ?? defaultFetch,
+      fetchFn: opts.fetchFn,
       tokenTtlSeconds: opts.tokenTtlSeconds ?? 3600,
     };
   }
@@ -153,9 +145,12 @@ export class PostgrestClient {
       let code: string | undefined;
       let message = res.body;
       try {
-        const parsed = JSON.parse(res.body);
-        code = parsed.code;
-        message = parsed.message ?? res.body;
+        const parsed: unknown = JSON.parse(res.body);
+        if (parsed && typeof parsed === "object") {
+          const p = parsed as { code?: unknown; message?: unknown };
+          if (typeof p.code === "string") code = p.code;
+          if (typeof p.message === "string") message = p.message;
+        }
       } catch {
         /* non-JSON error body */
       }

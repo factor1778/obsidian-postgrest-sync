@@ -1,18 +1,18 @@
 # TODO — PostgREST Sync Plugin
 
-> **Status (2026-07-01):** Phases 0–7 complete and **verified against a real
-> two-device setup** (salt agreement, restore-with-names, backup rotation,
-> restore binding, mass-push guard modal, orphan prune — all exercised live).
-> 55/55 tests, build clean. Desktop (macOS) in production use. Next up:
-> Phase 8 (iOS) and Phase 9 (community store release — can proceed
-> desktop-only, independent of iOS).
+> **Status (2026-12-28):** Phases 0–9 complete. **Plugin is LIVE in the Obsidian
+> Community directory** (community.obsidian.md, v0.1.2, mobile-capable).
+> 127/127 tests, build clean. Desktop (macOS) + iOS in production use.
+> Conflict-merge mechanism (Phase 8.5) device-validated. Releases: `gbumptag`
+> → push → CI → the directory picks up updates automatically.
 
 ## Phase 0 — Project scaffolding ✅
 - [x] Initialize Obsidian plugin project (TypeScript + esbuild, `manifest.json`, `package.json`, `tsconfig.json`)
 - [x] Repo layout: `src/main.ts`, `src/settings.ts`, `src/crypto.ts`, `src/api.ts`, `src/sync.ts`
-- [x] Test setup (vitest installed; eslint/prettier deferred)
+- [x] Test setup (vitest installed; eslint via `eslint-plugin-obsidianmd` — the directory's own review rule set — `npm run lint`; prettier still deferred)
 - [x] Example SQL migration for the `notes` table (`sql/001_init.sql`, grants commented)
-- [ ] (optional) eslint + prettier
+- [x] eslint (`eslint-plugin-obsidianmd`, `npm run lint`, error-free — added for the directory review)
+- [ ] (optional) prettier
 
 ## Phase 1 — Settings & config ✅
 - [x] Settings tab: PostgREST base URL, JWT secret (HS256) / role, custom HTTP headers (Name: value lines for Cloudflare Zero Trust), sync interval, exclude prefixes, encryption passphrase (persisted in plugin settings)
@@ -170,14 +170,16 @@ itself). Existing conflict copies have no base → pick-a-side fallback only.
 
 Out of scope (decided): word-level diff / YAML frontmatter key-level smart merges.
 
-## Phase 9 — Community plugins store release
+## Phase 9 — Community plugins store release ✅ LIVE (Dec 2026, v0.1.2)
 
 Goal: list **PostgREST Sync** in the official Obsidian Community directory
-(installable in-app from `community.obsidian.md`). Process verified against
-the current official docs (docs.obsidian.md/plugins/releasing +
-community-directory). **Submitting mobile-capable directly** (`isDesktopOnly:
-false` — Phase 8 iOS-verified, Aug 2026). Release flow: GitLab (source of
-truth) → push mirror → GitHub (public) — see `RELEASING.md`.
+(installable in-app from `community.obsidian.md`). **DONE — published via
+community.obsidian.md.** The old fork+PR flow via `obsidianmd/obsidian-releases`
+is retired — that repo is now a read-only hourly mirror (PRs disabled; the
+fork+PR docs floating around are stale). Submitting mobile-capable directly
+(`isDesktopOnly: false` — Phase 8 iOS-verified; no Node/Electron APIs, so
+mobile is legitimate per the submission requirements). Release flow: GitLab
+(source of truth) → push mirror → GitHub (public) — see `RELEASING.md`.
 
 ### Repository & metadata prerequisites
 - [x] Public repo — **done:** GitLab `home-lab-group/obsidian-postgrest-sync` (private, source of truth, `origin`) + push mirror → GitHub `factor1778/obsidian-postgrest-sync` (public, release channel); flow documented in `RELEASING.md`
@@ -190,20 +192,19 @@ truth) → push mirror → GitHub (public) — see `RELEASING.md`.
 ### Release artifacts (what Obsidian actually installs)
 - [x] GitHub release **`v0.1.0` published** via the workflow — assets verified: `main.js` (66 KB) + `manifest.json` as individual files; released manifest version matches the tag, `isDesktopOnly: false`
 - [ ] **Build verification**: the directory rebuilds from source (`npm run build`) and compares against the released `main.js` — keep the build reproducible: committed `package-lock.json` (exists ✓), pinned esbuild/tsc versions, no timestamps/nondeterminism in the bundle
-- [x] **GitHub Actions release workflow added** (`.github/workflows/release.yml` — on `v*` tag: `npm ci` → `npm test` → build → attaches `main.js` + `manifest.json` as individual assets via softprops/action-gh-release); fires on GitHub when the tag propagates from the GitLab mirror
+- [x] **GitHub Actions release workflow** (`.github/workflows/release.yml` — on v-less semver tag (`*.*.*`; a guard step rejects `v*` tags, enforcing the store convention that tag == manifest.version): `npm ci` → `npm test` → build → attaches `main.js` + `manifest.json` as individual assets); fires on GitHub when the tag propagates from the GitLab mirror
 - [ ] Source must stay readable — reviewers read the TypeScript (no obfuscation; current unminified esbuild bundle is fine)
 
-### Submission (obsidianmd/obsidian-releases)
-- [ ] Fork `obsidianmd/obsidian-releases`, add the entry to `community-plugins.json` (id, name, author, description, repo — listing order rules apply)
-- [ ] Open the submission PR: only `community-plugins.json` may be modified, allow maintainer edits, complete the PR template checkboxes ("tested on…", "release contains all required files as individual files…")
-- [ ] Automated review scans four sections — **Manifest, Releases, Source code, Build verification** (Error/Warning/Recommendation/Pass each); fix errors, publish a new release to re-trigger the scan
-- [ ] Expect reviewer questions about: network behavior (README documents it — only the user-configured PostgREST server + optional Zero Trust headers), secret handling (OS keychain via SecretStorage; audited in AGENTS.md), and that no telemetry exists
-- [ ] Optional: join the **beta plugins** list first if you want in-app installs before full directory acceptance
-- [ ] Add **screenshots** to the repo + README (the listing page renders a README excerpt; relative images are rewritten to the repo)
+### Submission (community.obsidian.md — the fork+PR flow is retired)
+- [x] **Published via community.obsidian.md** (sign in with an Obsidian account → link GitHub → add plugin) — live at v0.1.2; `obsidianmd/obsidian-releases` is now a read-only mirror (PRs disabled)
+- [x] In-app browser list (`community-plugins.json` asset) regenerates on Obsidian's schedule after publication
+- [ ] Automated directory review (Manifest / Releases / Source / Build) — watch the directory for guidance; fix errors by updating the repo + a new incremented release (`gbumptag` → push)
+- [ ] If questions arise: network behavior (README documents it — only the user-configured PostgREST server + optional Zero Trust headers), secret handling (OS keychain via SecretStorage; audited in AGENTS.md), no telemetry; look-alike `postgres-sync` (plaintext + embeddings vs our E2E encryption + path privacy)
+- [ ] Optional: add **screenshots** to the repo + README (the listing page renders a README excerpt; relative images are rewritten to the repo)
 
 ### Post-acceptance maintenance
-- [ ] Updates: bump `version` in manifest.json + package.json → tag `vX.Y.Z` → CI releases new assets; the repo's `manifest.json` determines the latest version — **only the initial submission goes through review**, later releases are picked up automatically
-- [ ] If `minAppVersion` ever changes: update the `community-plugins.json` entry via PR
+- [ ] Updates: `gbumptag manifest.json version` → push (`main` + v-less tag) → CI releases new assets; the repo's `manifest.json` at HEAD determines the latest version — later releases are picked up automatically (no review)
+- [ ] If `minAppVersion` ever changes: update it in the repo manifest (the directory reads HEAD); listing description edits happen on community.obsidian.md
 - [ ] Keep a CHANGELOG; triage GitHub issues on the public repo
 - [ ] Watch for review-criteria changes in the Obsidian developer docs
 

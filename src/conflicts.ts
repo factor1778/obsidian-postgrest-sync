@@ -63,8 +63,10 @@ export class ConflictIndex {
   async all(): Promise<ConflictIndexData> {
     try {
       const raw = await this.adapter.read(this.path);
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" ? parsed : {};
+      const parsed: unknown = JSON.parse(raw);
+      return parsed && typeof parsed === "object"
+        ? (parsed as ConflictIndexData)
+        : {};
     } catch {
       return {};
     }

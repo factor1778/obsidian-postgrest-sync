@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect } from "vitest";
 import { PostgrestClient, PostgrestError, type RequestFn } from "./api";
 
 interface Captured {
@@ -36,7 +36,12 @@ function makeClient(fn: RequestFn) {
 
 function decodeJwtPayload(jwt: string): Record<string, unknown> {
   const payload = jwt.split(".")[1];
-  return JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
+  const parsed: unknown = JSON.parse(
+    atob(payload.replace(/-/g, "+").replace(/_/g, "/")),
+  );
+  return parsed && typeof parsed === "object"
+    ? (parsed as Record<string, unknown>)
+    : {};
 }
 
 describe("PostgrestClient", () => {
@@ -44,9 +49,9 @@ describe("PostgrestClient", () => {
     const { fn } = mockFetch({ body: [] });
     const client = makeClient(fn);
     const jwt = await client.makeJwt();
-    const [headerB64, payloadB64, sigB64] = jwt.split(".");
+    const [headerB64, _payloadB64, sigB64] = jwt.split(".");
     expect(headerB64).toBeTruthy();
-    const header = JSON.parse(atob(headerB64.replace(/-/g, "+").replace(/_/g, "/")));
+    const header: unknown = JSON.parse(atob(headerB64.replace(/-/g, "+").replace(/_/g, "/")));
     expect(header).toEqual({ alg: "HS256", typ: "JWT" });
     const payload = decodeJwtPayload(jwt);
     expect(payload.role).toBe("sync_user");
@@ -92,7 +97,10 @@ describe("PostgrestClient", () => {
     expect(call.init.method).toBe("POST");
     const headers = call.init.headers as Record<string, string>;
     expect(headers["Prefer"]).toContain("resolution=merge-duplicates");
-    const body = JSON.parse(call.init.body as string);
+    const body = JSON.parse(call.init.body as string) as {
+      id?: string;
+      rev?: number;
+    };
     expect(body.id).toBe("11111111-1111-4111-8111-111111111111");
     expect(body.rev).toBe(2);
   });
@@ -130,7 +138,7 @@ describe("PostgrestClient", () => {
     const call = calls[0];
     expect(call.init.method).toBe("PATCH");
     expect(call.url).toContain("id=eq.22222222-2222-4222-8222-222222222222");
-    const body = JSON.parse(call.init.body as string);
+    const body = JSON.parse(call.init.body as string) as { deleted_at?: string };
     expect(body.deleted_at).toBeTruthy();
   });
 

@@ -48,5 +48,7 @@ export const DEFAULT_SETTINGS: PostgrestSyncSettings = {
   kdfSalt: "",
   kdfVerifier: "",
   deviceId: "",
-  excludeGlobs: [".obsidian/", ".trash/"],
+  // The config folder is not necessarily ".obsidian" (Vault#configDir) —
+  // main.ts onload adds the actual `<configDir>/` exclude at load time.
+  excludeGlobs: [".trash/"],
 };

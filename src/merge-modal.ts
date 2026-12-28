@@ -5,11 +5,10 @@
 // the vault note, right = the conflict copy) with changed lines highlighted,
 // plus per-side origin + timestamp, and Keep left / Keep right / Skip.
 //
-// Mobile-friendly: panes stack under 600px. Styling is injected as a scoped
-// <style> in the modal content (no styles.css — keeps the release asset list
-// unchanged).
+// Mobile-friendly: panes stack under 600px. Styling lives in styles.css
+// (Obsidian loads it automatically next to main.js).
 
-import { Modal, Notice, moment, type App } from "obsidian";
+import { Modal, Notice, type App } from "obsidian";
 import {
   resolveConflict,
   type ConflictScan,
@@ -17,21 +16,6 @@ import {
   type Resolution,
 } from "./merge-conflicts";
 import { buildDiffRows, type DiffRow } from "./diff-rows";
-
-const DIFF_STYLE = `
-.pgs-merge-diff { margin: 8px 0; border: 1px solid var(--background-modifier-border); border-radius: 8px; overflow: hidden; }
-.pgs-merge-diff-heads { display: flex; gap: 1px; background: var(--background-secondary); }
-.pgs-merge-pane { margin: 8px 0; border: 1px solid var(--background-modifier-border); border-radius: 8px; overflow: hidden; }
-.pgs-merge-pane-head { padding: 4px 8px; font-size: 0.8em; font-weight: 600; background: var(--background-secondary); }
-.pgs-merge-diff-heads .pgs-merge-pane-head { flex: 1 1 0; min-width: 0; }
-.pgs-merge-diff-body { max-height: 40vh; overflow-y: auto; }
-.pgs-merge-diff-line { display: flex; gap: 1px; }
-.pgs-merge-cell { flex: 1 1 0; min-width: 0; padding: 1px 8px; font-family: var(--font-monospace); font-size: 0.8em; white-space: pre-wrap; word-break: break-word; min-height: 1.4em; }
-.pgs-merge-changed-left { background: rgba(255, 80, 80, 0.16); }
-.pgs-merge-changed-right { background: rgba(80, 200, 120, 0.15); }
-.pgs-merge-elided { padding: 2px 8px; font-size: 0.75em; color: var(--text-muted); text-align: center; background: var(--background-secondary); }
-.pgs-merge-meta { margin: 0.2em 0; font-size: 0.85em; color: var(--text-muted); }
-`;
 
 /** Below this viewport width the two panes stack (full left pane, then full
  * right pane) instead of side-by-side paired rows — per-row pairing is
@@ -46,7 +30,13 @@ const ELIDE_AFTER = 8;
 const ELIDE_KEEP = 2;
 
 function fmtTs(iso: string | null | undefined): string {
-  return iso ? moment(iso).format("YYYY-MM-DD HH:mm") : "unknown time";
+  if (!iso) return "unknown time";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "unknown time";
+  const p = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(
+    d.getHours(),
+  )}:${p(d.getMinutes())}`;
 }
 
 function sideLabel(
@@ -77,8 +67,6 @@ export class MergeConflictsModal extends Modal {
   onOpen(): void {
     const { contentEl, titleEl } = this;
     titleEl.setText("Merge conflicts");
-    const style = contentEl.createEl("style");
-    style.textContent = DIFF_STYLE;
     contentEl.createEl("p", {
       text: "These conflicts could not be merged automatically. The diff shows both versions — changed lines are highlighted. Choose which side to keep, or skip and resolve later (the copies stay in your vault).",
     });
@@ -86,12 +74,7 @@ export class MergeConflictsModal extends Modal {
   }
 
   private async renderBlock(scan: ConflictScan): Promise<void> {
-    const block = this.contentEl.createDiv({
-      attr: {
-        style:
-          "margin-bottom:1.25em; padding-bottom:1em; border-bottom:1px solid var(--background-modifier-border);",
-      },
-    });
+    const block = this.contentEl.createDiv({ cls: "pgs-merge-block" });
     block.createEl("strong", { text: scan.basePath });
     block.createEl("br");
 
@@ -100,8 +83,8 @@ export class MergeConflictsModal extends Modal {
     const rightLabel = entry ? sideLabel(entry.right, "conflict copy") : "conflict copy";
     const leftTs = entry ? fmtTs(entry.left.updated_at) : "unknown time";
     const rightTs = entry ? fmtTs(entry.right.updated_at) : "unknown time";
-    block.createEl("div", { cls: "pgs-merge-meta", text: `Left — ${leftLabel} · ${leftTs}` });
-    block.createEl("div", { cls: "pgs-merge-meta", text: `Right — ${rightLabel} · ${rightTs}` });
+    block.createDiv({ cls: "pgs-merge-meta", text: `Left — ${leftLabel} · ${leftTs}` });
+    block.createDiv({ cls: "pgs-merge-meta", text: `Right — ${rightLabel} · ${rightTs}` });
 
     if (!scan.baseExists) {
       block.createEl("p", {

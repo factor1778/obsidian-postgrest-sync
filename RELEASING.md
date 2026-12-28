@@ -43,7 +43,7 @@ so the tag and the manifest can never disagree (the store bot requires
    propagates both to GitHub.
 4. **Wait ~1–2 min.** The GitHub **Release** workflow
    (`.github/workflows/release.yml`) fires on the tag: runs tests + build and
-   attaches `main.js` + `manifest.json` as **individual** assets to the GitHub
+   attaches `main.js` + `manifest.json` + `styles.css` as **individual** assets to the GitHub
    release `vX.Y.Z`. The store bot requires individual files, not a zip.
 5. **Verify the release:**
    - Release exists with both assets:
@@ -71,20 +71,31 @@ so the tag and the manifest can never disagree (the store bot requires
   git ls-remote https://github.com/factor1778/obsidian-postgrest-sync.git "refs/tags/vX.Y.Z"
   ```
 
-## One-time community store submission
+## Community directory submission — LIVE (Dec 2026, v0.1.2)
 
-See the Phase 9 checklist in `TODO.md` (verified against the official docs):
-fork `obsidianmd/obsidian-releases` → add the entry to `community-plugins.json`
-→ open the PR (only that file may be modified) → the automated review scans
-manifest / releases / source / build. The plugin is submitted
-**mobile-capable** (`isDesktopOnly: false` — iOS device-verified, Aug 2026).
+Submitted through the **Obsidian Community directory** at
+[community.obsidian.md](https://community.obsidian.md): sign in with an
+Obsidian account → link the GitHub account → add the plugin. The directory
+runs an automated review over the manifest (at the default branch HEAD), the
+matching GitHub release, and the source/build.
+
+**The old fork+PR flow is retired:** `obsidianmd/obsidian-releases` is now a
+read-only hourly mirror of the directory (PRs disabled) — submissions never
+touch it. The in-app browser list (`community-plugins.json` asset) regenerates
+on Obsidian's schedule after publication.
+
+Submitted **mobile-capable** (`isDesktopOnly: false` — iOS device-verified;
+no Node/Electron APIs, so mobile is legitimate per the submission
+requirements).
 
 ## Updates after acceptance
 
-Only the initial submission goes through review; later releases are picked up
-automatically: `gbumptag manifest.json version` → push → CI attaches the new
-assets. If `minAppVersion` ever changes, the `community-plugins.json` entry
-needs a PR.
+Releases are picked up automatically: `gbumptag manifest.json version` →
+push → CI attaches the new assets → users get the update in-app. Review
+feedback is addressed by updating the repo + publishing a new incremented
+release. Listing description/entry edits happen on community.obsidian.md;
+`minAppVersion` changes go in the repo manifest (the directory reads it from
+HEAD).
 
 ## Appendix: the `gbumptag` function
 

@@ -129,10 +129,13 @@ export async function verifyPassphrase(
 ): Promise<boolean> {
   try {
     const key = await deriveKey(passphrase, saltB64);
-    const blob: EncryptedBlob = JSON.parse(
+    const parsed: unknown = JSON.parse(
       new TextDecoder().decode(fromBase64(verifierB64)),
     );
-    return (await decryptNote(key, blob)) === VERIFIER_PLAINTEXT;
+    if (!parsed || typeof parsed !== "object") return false;
+    return (
+      (await decryptNote(key, parsed as EncryptedBlob)) === VERIFIER_PLAINTEXT
+    );
   } catch {
     return false;
   }
