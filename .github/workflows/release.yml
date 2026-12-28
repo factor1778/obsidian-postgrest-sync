@@ -1,14 +1,17 @@
 name: Release
 
-# Fires when a v* tag lands on GitHub. Tags propagate from GitLab (source of
-# truth) via the push mirror — see RELEASING.md. Runs the test suite, builds
-# the plugin, and attaches the store-required assets (main.js + manifest.json
-# as INDIVIDUAL files — the obsidian-releases bot checks this) to the release.
+# Fires when a version tag lands on GitHub. Tags propagate from GitLab (source
+# of truth) via the push mirror — see RELEASING.md. The community store
+# requires the release tag to equal manifest.version EXACTLY (no `v` prefix),
+# so the trigger matches plain semver tags and the first step rejects
+# v-prefixed ones. Runs the test suite, builds the plugin, and attaches the
+# store-required assets (main.js + manifest.json as INDIVIDUAL files — the
+# obsidian-releases bot checks this) to the release.
 
 on:
   push:
     tags:
-      - "v*"
+      - "*.*.*"
 
 permissions:
   contents: write
@@ -17,6 +20,13 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      - name: Enforce store tag convention (no v prefix)
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            echo "::error::Tag '${GITHUB_REF_NAME}' has a v prefix — the community store requires the release tag to equal manifest.version exactly (e.g. 0.1.1, not v0.1.1)."
+            exit 1
+          fi
+
       - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7

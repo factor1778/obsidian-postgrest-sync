@@ -18,17 +18,21 @@ Releases are **tag-driven**. The `gbumptag` shell function (maintainer's shell
 profile; full source in the appendix below) bumps the patch version from the
 latest tag, syncs `manifest.json`, commits the sync, and tags **that commit** —
 so the tag and the manifest can never disagree (the store bot requires
-`manifest.version` == the release tag).
+`manifest.version` == the release tag). **This repo's tags are v-less**
+(`0.1.1`, not `v0.1.1`): the store looks for a release tagged *identically* to
+`manifest.version`, and CI rejects `v`-prefixed tags loudly.
 
 1. **Keep the tree green:** `npm run build && npx vitest run`.
    User-facing changes? Update the README first (and document any new
    `sql/NNN_*.sql` migration in the README's setup section).
 2. **Bump + tag (one command):** `gbumptag manifest.json version` — it
-   - computes the next version (patch bump from the latest tag, e.g.
-     `v0.2.3` → `v0.2.4`),
+   - computes the next version (patch bump from the latest tag, following
+     that tag's `v`-prefix convention — this repo is v-less: `0.1.1` →
+     `0.1.2`),
    - writes it into `manifest.json` and commits it
-     (`bump manifest.json to vX.Y.Z`),
-   - creates the annotated tag `vX.Y.Z` **on that commit**,
+     (`bump manifest.json to X.Y.Z`),
+   - creates the annotated tag `X.Y.Z` (**no `v`** — the store requires the
+     tag to equal `manifest.version` exactly) **on that commit**,
    - prints the exact push command.
 
    Generic form: `gbumptag <file> <field> [value]` — `.json` / `.yaml` /
@@ -88,15 +92,18 @@ Paste into your shell profile (zsh/bash; macOS `sed`):
 
 ```zsh
 gbumptag() {
-    local latest new_tag version major minor patch file field value branch
-    latest=$(git tag --sort=-v:refname | head -1)
+    local latest new_tag version major minor patch prefix file field value branch
+    # newest tag BY VERSION, v-prefix ignored (so 0.3.0 outranks v0.2.3)
+    latest=$(git tag | awk '{v=$0; sub(/^v/,"",v); print v "\t" $0}' | sort -V | tail -1 | cut -f2)
     if [[ -z "$latest" ]]; then
       new_tag="v1.0.0"
     else
-      version="${latest#v}"
+      prefix=""
+      [[ "$latest" == v* ]] && prefix="v"    # follow that tag's convention
+      version="${latest#$prefix}"
       IFS='.' read -r major minor patch <<< "$version"
       patch=$((patch + 1))
-      new_tag="v${major}.${minor}.${patch}"
+      new_tag="${prefix}${major}.${minor}.${patch}"
     fi
     file="${1:-}"
     field="${2:-}"

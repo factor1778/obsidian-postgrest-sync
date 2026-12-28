@@ -25,7 +25,7 @@ account.
 ```
 
 **Status:** Phases 0–8 complete — desktop (macOS) in production use and iOS
-verified on a real iPhone (61/61 tests). Windows/Linux should work (untested).
+verified on a real iPhone (127/127 tests). Windows/Linux should work (untested).
 Roadmap: **Phase 8.5** conflict merge mechanism (planned), **Phase 9** community
 store release. See `TODO.md`.
 
@@ -414,7 +414,7 @@ in `src/crypto.ts` with unit tests. A security audit is documented in
 ```bash
 npm install
 npm run build        # typecheck + esbuild → main.js
-npx vitest run       # 61/61 tests
+npx vitest run       # 127/127 tests
 ```
 
 Layout: `src/main.ts` (plugin + settings UI) · `src/sync.ts` (engine) ·
