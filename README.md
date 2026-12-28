@@ -45,7 +45,9 @@ store release. See `TODO.md`.
 - 🧩 **Conflict auto-merge** — the "Merge conflicts" command pairs conflict
   copies with their base notes and 3-way merges them automatically when a
   verifiable common base exists; overlapping edits are never guessed — they
-  get an explicit keep-left/keep-right choice with per-side origin + timestamp
+  get an explicit keep-left/keep-right choice with per-side origin + timestamp.
+  Resolutions propagate: stale conflict copies are cleared automatically on
+  every device once the server version moves past the conflict
 - ⚡ **Live sync** — immediate on vault changes (bursts coalesce into one
   trailing sync), catch-up on mobile foreground resume, periodic reconciliation
   (default 5 min, configurable); manual "Sync now" anytime
@@ -291,7 +293,11 @@ Watch the status bar; the notice summarizes `↑pushed ↓pulled ⚠conflicts �
   local, never-synced conflict index. "Merge conflicts" 3-way merges from that
   base where clean; overlapping hunks are never guessed — you pick a side
   explicitly. Resolved notes push as normal revisions, re-parented so other
-  devices see a fast-forward instead of a new conflict.
+  devices see a fast-forward instead of a new conflict. **Resolutions also
+  propagate automatically:** on the next sync, each device clears conflict
+  copies whose note's server version has moved past the conflict (resolved or
+  superseded on another device) or was tombstoned — no stale `conflict-`
+  files linger on other devices.
 
 ### Safety rails (Phase 7, all verified live)
 

@@ -23,7 +23,7 @@ import {
 import { StateStore } from "./state";
 import type { NoteState } from "./state";
 import { BaseStore } from "./merge-bases";
-import { ConflictIndex, type ConflictSide } from "./conflicts";
+import { ConflictIndex, type ConflictSide, type ConflictEntry } from "./conflicts";
 
 export interface NoteRow {
   id: string;
@@ -90,6 +90,10 @@ export interface SyncReport {
   renames: number;
   rebound: number; // untracked local files re-bound to existing rows (restore)
   errors: string[];
+  /** Stale conflict copies cleared because the server version moved past the
+   *  conflict (resolved/superseded on another device) or the note was
+   *  tombstoned. Resolutions therefore propagate to every device. */
+  staleConflictsRemoved?: number;
   /** Set when the mass-push guard cancelled the push phase. */
   cancelled?: string;
 }
@@ -219,6 +223,23 @@ export class SyncEngine {
       }
     }
 
+    // Conflict reconciliation map: note id -> local conflict copy (if any).
+    // A copy is stale (and removed during pull) once the server version moves
+    // past the version recorded in its entry — i.e. the conflict was resolved
+    // or superseded on another device — or the note is tombstoned.
+    const conflictByNote = new Map<string, string>();
+    let conflictIndex: Record<string, ConflictEntry> = {};
+    if (this.deps.conflicts) {
+      try {
+        conflictIndex = await this.deps.conflicts.all();
+        for (const [copyPath, entry] of Object.entries(conflictIndex)) {
+          conflictByNote.set(entry.note_uuid, copyPath);
+        }
+      } catch {
+        // Reconciliation is best-effort; never block the sync.
+      }
+    }
+
     // --- scan vault ---
     const allFiles = (await vault.listFiles()).filter(
       (f) => f.endsWith(".md") && !this.isExcluded(f),
@@ -251,6 +272,28 @@ export class SyncEngine {
     for (const row of rows) {
       try {
         if (row.updated_at > maxSeen) maxSeen = row.updated_at;
+
+        // Stale-conflict reconciliation: clear a conflict copy once the
+        // server version has moved past the conflict (resolved/superseded on
+        // another device) or the note is tombstoned.
+        const staleCopy = conflictByNote.get(row.id);
+        if (staleCopy) {
+          const cEntry = conflictIndex[staleCopy];
+          const superseded =
+            !!cEntry &&
+            (row.deleted_at !== null ||
+              (row.version_id != null &&
+                cEntry.row_version_id != null &&
+                row.version_id !== cEntry.row_version_id));
+          if (superseded) {
+            await vault.delete(staleCopy);
+            await this.deps.conflicts!.delete(staleCopy);
+            report.staleConflictsRemoved = (report.staleConflictsRemoved ?? 0) + 1;
+            conflictByNote.delete(row.id);
+            delete conflictIndex[staleCopy];
+          }
+        }
+
         const entry = state.getNote(row.id);
 
         if (row.deleted_at) {
@@ -381,6 +424,14 @@ export class SyncEngine {
           });
           await this.deps.bases?.setIfChanged(row.id, row.version_id ?? null, content);
           report.pulled++;
+        } else if (row.version_id && row.version_id === entry.versionId) {
+          // The row IS the version our state tracks — e.g. a re-pull after a
+          // merge resolution re-parented state to it (watermark freezes can
+          // re-pull already-processed rows when ANY row fails). The local
+          // file is simply newer than the tracked version: not a conflict;
+          // the push phase uploads it. Without this guard, re-pulling a
+          // resolved row would recreate the conflict copy every sync.
+          continue;
         } else if (row.device_id === this.deps.deviceId) {
           // Row pushed by THIS device: the local file is simply newer than our
           // last push (e.g. edited again right after — create-then-edit). Not a

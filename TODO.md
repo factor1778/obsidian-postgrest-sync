@@ -152,10 +152,18 @@ itself). Existing conflict copies have no base → pick-a-side fallback only.
   origin + timestamp per side; delete-copy/keep-copy when the base is missing);
   holds the `syncing` flag during the operation so state load/save can't race a
   background sync; flushes a sync after resolution
+- [x] **Resolution propagation** (found in device validation): conflict copies are
+  local artifacts, so nothing told the OTHER device a conflict was resolved.
+  Sync-time reconciliation: when a pulled row's `version_id` moves past the
+  index entry's `row_version_id` (resolved/superseded on another device) or the
+  row is tombstoned, the device removes the stale conflict copy + entry
+  (summary shows 🧹N). Regression tests: propagation fast-forward, open conflict
+  survives unchanged-server re-pull, tombstone clears the copy
 - [ ] **DEVICE VALIDATION — USER**: fresh two-device conflict → auto-merge when
   edits are in different regions; Modal pick-a-side when they overlap; legacy
   conflict copies (pre-feature) show best-effort labels and resolve pick-a-side;
   resolved note propagates to the other device without a conflict copy there
+  (version guard + propagation fix are in the pending build)
 - **MVP = the five items above** (auto-merge + manual fallback for overlapping hunks)
 - [ ] Interactive resolution UI: per-hunk Modal (base/ours/theirs panes; Use mine / Use theirs / Keep both) — genuinely more work (custom diff UI + mobile ergonomics). **Defer until real conflict frequency is known** — if auto-merge covers ~90% of conflicts, the diff UI may never pay for itself
 - [ ] Mobile-friendly resolution view (list-of-hunks layout for small screens)

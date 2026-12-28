@@ -10,6 +10,7 @@ import {
 import { StateStore, type StateStorage } from "./state";
 import { BaseStore } from "./merge-bases";
 import { ConflictIndex } from "./conflicts";
+import { collectConflicts, resolveConflict } from "./merge-conflicts";
 import type { DataAdapter } from "obsidian";
 import { deriveKey, encryptNote, decryptNote, encryptPath, decryptPath, generateSalt, sha256Hex } from "./crypto";
 
@@ -47,6 +48,7 @@ class MemoryVault implements VaultLike {
 /** Minimal in-memory DataAdapter for BaseStore/ConflictIndex in tests. */
 class MemoryDataAdapter {
   files = new Map<string, string>();
+  dirs = new Set<string>();
   async read(p: string): Promise<string> {
     if (!this.files.has(p)) throw new Error(`missing ${p}`);
     return this.files.get(p)!;
@@ -56,6 +58,12 @@ class MemoryDataAdapter {
   }
   async remove(p: string): Promise<void> {
     if (!this.files.delete(p)) throw new Error(`missing ${p}`);
+  }
+  async exists(p: string): Promise<boolean> {
+    return this.files.has(p) || this.dirs.has(p);
+  }
+  async mkdir(p: string): Promise<void> {
+    this.dirs.add(p);
   }
 }
 
@@ -218,6 +226,7 @@ describe("SyncEngine", () => {
     api.rows.get(id)!.iv = newer.iv;
     api.rows.get(id)!.updated_at = "2024-06-02T00:00:00Z";
     api.rows.get(id)!.device_id = "device-b"; // a FOREIGN device pushed this version
+    api.rows.get(id)!.version_id = "remote-v1"; // a foreign push always mints a new version id
 
     vault.files.set("shared.md", "MY LOCAL EDIT"); // diverged locally
 
@@ -275,6 +284,7 @@ describe("SyncEngine", () => {
     api.rows.get(id)!.iv = newer.iv;
     api.rows.get(id)!.updated_at = "2024-06-02T00:00:00Z";
     api.rows.get(id)!.device_id = "device-b"; // foreign device pushed this version
+    api.rows.get(id)!.version_id = "remote-v1"; // a foreign push always mints a new version id
 
     vault.files.set("shared.md", "MY LOCAL EDIT"); // diverged locally
     await engine.sync(); // conflict copy created (local kept + pushed)
@@ -1059,5 +1069,180 @@ describe("SyncEngine", () => {
     expect(entry.right.origin).toBe("local");
     // Sidecar tracks the adopted version
     expect(await bases.get(id)).toEqual({ version_id: "v2-uuid", content: "remote version" });
+  });
+
+  it("resolution sticks: re-pulling a resolved row does NOT recreate the conflict (version guard)", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("note.md", "v1");
+    const api = new MemoryApi();
+    const mem = new MemoryDataAdapter();
+    const bases = new BaseStore(mem as unknown as DataAdapter, "plugin");
+    const conflicts = new ConflictIndex(mem as unknown as DataAdapter, "plugin/merge-conflicts.json");
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { bases, conflicts, deviceId: "device-aaaaaaaaaaaa" });
+    await engine.sync(); // push v1
+    const [id] = state.allNotes()[0];
+    const ourVersion = state.allNotes()[0][1].versionId!;
+
+    // Foreign device pushes a version based on ours
+    const row = api.rows.get(id)!;
+    const remote = await encryptNote(key, "REMOTE VERSION");
+    row.content = remote.content;
+    row.iv = remote.iv;
+    row.device_id = "device-b";
+    row.version_id = "v2-uuid";
+    row.parent_version_id = ourVersion;
+    row.updated_at = "2024-06-02T00:00:00Z";
+    row.rev = 2;
+
+    vault.files.set("note.md", "MY RESOLVED VERSION");
+    const report1 = await engine.sync();
+    expect(report1.conflicts).toBe(1);
+    const copyPath = [...vault.files.keys()].find((f) => f.includes("conflict"))!;
+    expect(vault.files.has(copyPath)).toBe(true);
+
+    // Resolve: keep left (my version)
+    const scans = await collectConflicts(vault, conflicts);
+    expect(scans).toHaveLength(1);
+    await resolveConflict({ vault, state, conflicts }, scans[0], "keep-left");
+    expect(vault.files.has(copyPath)).toBe(false);
+    expect(state.getNote(id)!.versionId).toBe("v2-uuid"); // re-parented to the row
+
+    // Simulate a watermark freeze: force a full re-pull of the row
+    await state.setWatermark("1970-01-01T00:00:00Z");
+    const report2 = await engine.sync();
+
+    expect(report2.conflicts).toBe(0); // version guard: no re-conflict
+    expect(vault.files.has(copyPath)).toBe(false); // and no new copy
+    expect(vault.files.get("note.md")).toBe("MY RESOLVED VERSION"); // local kept
+    expect(report2.pushed).toBe(1); // resolved content pushes back to the server
+    const rowAfter = api.rows.get(id)!;
+    expect(await decryptNote(key, { content: rowAfter.content, iv: rowAfter.iv })).toBe("MY RESOLVED VERSION");
+    expect(rowAfter.parent_version_id).toBe("v2-uuid"); // fast-forward lineage for other devices
+  });
+
+  it("stale conflict copy is cleared when the server version moves past the conflict (resolution propagates)", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("shared.md", "v1");
+    const api = new MemoryApi();
+    const mem = new MemoryDataAdapter();
+    const bases = new BaseStore(mem as unknown as DataAdapter, "plugin");
+    const conflicts = new ConflictIndex(mem as unknown as DataAdapter, "plugin/merge-conflicts.json");
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { bases, conflicts, deviceId: "device-aaaaaaaaaaaa" });
+    await engine.sync(); // push v1 (version V1)
+    const [id] = state.allNotes()[0];
+
+    // Another device pushes a version based on V1; we ALSO edited locally.
+    const row = api.rows.get(id)!;
+    const remote = await encryptNote(key, "REMOTE VERSION");
+    row.content = remote.content;
+    row.iv = remote.iv;
+    row.device_id = "device-x";
+    row.version_id = "vA";
+    row.parent_version_id = state.allNotes()[0][1].versionId!;
+    row.updated_at = "2024-06-02T00:00:00Z";
+    row.rev = 2;
+    vault.files.set("shared.md", "MY EDIT");
+
+    const report1 = await engine.sync();
+    expect(report1.conflicts).toBe(1); // path 2: both modified
+    const copyPath = [...vault.files.keys()].find((f) => f.includes("conflict"))!;
+    expect(vault.files.get(copyPath)).toBe("REMOTE VERSION"); // remote saved as copy; local kept
+    expect(vault.files.get("shared.md")).toBe("MY EDIT");
+    const ourPushed = api.rows.get(id)!.version_id!; // our push overwrote the row (LWW)
+
+    // The other device resolves and pushes a resolved version parented off ours.
+    // (Fresh reference — the push replaced the row object in the store.)
+    const row2 = api.rows.get(id)!;
+    const resolved = await encryptNote(key, "RESOLVED VERSION");
+    row2.content = resolved.content;
+    row2.iv = resolved.iv;
+    row2.device_id = "device-x";
+    row2.version_id = "vRes";
+    row2.parent_version_id = ourPushed;
+    row2.updated_at = "2024-06-03T00:00:00Z";
+    row2.rev = 4;
+    const report2 = await engine.sync();
+
+    // The stale conflict copy is cleared automatically (the entry tracked vA;
+    // the server moved past it)...
+    expect(report2.staleConflictsRemoved).toBe(1);
+    expect(report2.conflicts).toBe(0);
+    expect(vault.files.has(copyPath)).toBe(false);
+    expect(Object.keys(await conflicts.all())).toHaveLength(0);
+    // ...and the resolved content propagates: our local matches our pushed
+    // version (unmodified) and vRes parents off it -> fast-forward adopt.
+    expect(vault.files.get("shared.md")).toBe("RESOLVED VERSION");
+    expect(state.getNote(id)!.versionId).toBe("vRes");
+  });
+
+  it("an open conflict copy survives re-pulls while the server version is unchanged", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("shared.md", "v1");
+    const api = new MemoryApi();
+    const mem = new MemoryDataAdapter();
+    const bases = new BaseStore(mem as unknown as DataAdapter, "plugin");
+    const conflicts = new ConflictIndex(mem as unknown as DataAdapter, "plugin/merge-conflicts.json");
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { bases, conflicts, deviceId: "device-aaaaaaaaaaaa" });
+    await engine.sync(); // push v1 (V1)
+
+    // A foreign device pushes an edit based on a STALE ancestor (sibling overwrite).
+    const [id] = state.allNotes()[0];
+    const row = api.rows.get(id)!;
+    const foreign = await encryptNote(key, "FOREIGN VERSION");
+    row.content = foreign.content;
+    row.iv = foreign.iv;
+    row.device_id = "device-x";
+    row.version_id = "vX";
+    row.parent_version_id = "stale-base"; // NOT our tracked version
+    row.updated_at = "2024-06-02T00:00:00Z";
+    row.rev = 2;
+
+    const report1 = await engine.sync();
+    expect(report1.conflicts).toBe(1); // path 1: sibling overwrite
+    const copyPath = [...vault.files.keys()].find((f) => f.includes("conflict"))!;
+    expect(vault.files.get(copyPath)).toBe("v1"); // our version preserved in the copy
+    expect(vault.files.get("shared.md")).toBe("FOREIGN VERSION"); // adopted
+
+    // Re-pull the SAME version (watermark reset): the conflict is still open.
+    await state.setWatermark("1970-01-01T00:00:00Z");
+    const report2 = await engine.sync();
+    expect(report2.staleConflictsRemoved).toBeUndefined();
+    expect(vault.files.has(copyPath)).toBe(true);
+    expect(Object.keys(await conflicts.all())).toHaveLength(1);
+  });
+
+  it("a tombstoned note clears its conflict copy", async () => {
+    const vault = new MemoryVault();
+    vault.files.set("shared.md", "v1");
+    const api = new MemoryApi();
+    const mem = new MemoryDataAdapter();
+    const bases = new BaseStore(mem as unknown as DataAdapter, "plugin");
+    const conflicts = new ConflictIndex(mem as unknown as DataAdapter, "plugin/merge-conflicts.json");
+    const { engine, state } = makeEngine(vault, api, new MemoryStorage(), { bases, conflicts, deviceId: "device-aaaaaaaaaaaa" });
+    await engine.sync();
+
+    const [id] = state.allNotes()[0];
+    const row = api.rows.get(id)!;
+    const foreign = await encryptNote(key, "FOREIGN VERSION");
+    row.content = foreign.content;
+    row.iv = foreign.iv;
+    row.device_id = "device-x";
+    row.version_id = "vX";
+    row.parent_version_id = "stale-base";
+    row.updated_at = "2024-06-02T00:00:00Z";
+    row.rev = 2;
+    await engine.sync(); // sibling conflict copy created
+    const copyPath = [...vault.files.keys()].find((f) => f.includes("conflict"))!;
+    expect(vault.files.has(copyPath)).toBe(true);
+
+    // Remote device tombstones the note.
+    row.deleted_at = "2024-06-03T00:00:00Z";
+    row.updated_at = "2024-06-03T00:00:00Z";
+    const report2 = await engine.sync();
+
+    expect(report2.staleConflictsRemoved).toBe(1);
+    expect(vault.files.has(copyPath)).toBe(false);
+    expect(Object.keys(await conflicts.all())).toHaveLength(0);
+    expect(vault.files.has("shared.md")).toBe(false); // remote delete still wins
   });
 });

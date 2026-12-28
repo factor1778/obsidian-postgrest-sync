@@ -28,8 +28,21 @@ export class BaseStore {
     private dir: string,
   ) {}
 
+  private dirReady = false;
+
   private path(uuid: string): string {
     return `${this.dir}/merge-bases/${uuid}.json`;
+  }
+
+  /** The merge-bases/ subfolder may not exist yet — create it on first write.
+   * (DataAdapter.write does not reliably create missing parent directories.) */
+  private async ensureDir(): Promise<void> {
+    if (this.dirReady) return;
+    const dir = `${this.dir}/merge-bases`;
+    if (!(await this.adapter.exists(dir))) {
+      await this.adapter.mkdir(dir);
+    }
+    this.dirReady = true;
   }
 
   /** The stored base, or null when missing/corrupt (base unavailable). */
@@ -51,22 +64,29 @@ export class BaseStore {
   }
 
   async set(uuid: string, versionId: string, content: string): Promise<void> {
+    await this.ensureDir();
     await this.adapter.write(
       this.path(uuid),
       JSON.stringify({ version_id: versionId, content }),
     );
   }
 
-  /** Write only when the stored version differs (idle syncs skip the write). */
+  /** Write only when the stored version differs (idle syncs skip the write).
+   * Best-effort: a failed base write must NEVER fail the sync row — it just
+   * means pick-a-side (no auto-merge) at resolution time. */
   async setIfChanged(
     uuid: string,
     versionId: string | null | undefined,
     content: string,
   ): Promise<void> {
     if (!versionId) return; // legacy row without lineage — no base to store
-    const existing = await this.get(uuid);
-    if (existing?.version_id === versionId) return;
-    await this.set(uuid, versionId, content);
+    try {
+      const existing = await this.get(uuid);
+      if (existing?.version_id === versionId) return;
+      await this.set(uuid, versionId, content);
+    } catch {
+      /* best-effort — base unavailable at worst */
+    }
   }
 
   async delete(uuid: string): Promise<void> {

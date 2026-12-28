@@ -384,7 +384,8 @@ export default class PostgrestSyncPlugin extends Plugin {
         return report;
       }
       const reboundPart = report.rebound ? ` ⟲${report.rebound}` : "";
-      const summary = `↑${report.pushed} ↓${report.pulled} ⚠${report.conflicts} 🗑${report.softDeleted + report.deletedLocal}${reboundPart}`;
+      const stalePart = report.staleConflictsRemoved ? ` 🧹${report.staleConflictsRemoved}` : "";
+      const summary = `↑${report.pushed} ↓${report.pulled} ⚠${report.conflicts} 🗑${report.softDeleted + report.deletedLocal}${reboundPart}${stalePart}`;
       if (report.errors.length) {
         // Log only paths/messages, never note content or keys.
         console.error("PostgREST Sync errors:", report.errors);

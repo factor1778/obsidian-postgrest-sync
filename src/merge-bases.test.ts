@@ -5,6 +5,7 @@ import { BaseStore } from "./merge-bases";
 /** Minimal in-memory DataAdapter (the stores only use read/write/remove). */
 class MemoryDataAdapter {
   files = new Map<string, string>();
+  dirs = new Set<string>();
   async read(p: string): Promise<string> {
     if (!this.files.has(p)) throw new Error(`missing ${p}`);
     return this.files.get(p)!;
@@ -14,6 +15,12 @@ class MemoryDataAdapter {
   }
   async remove(p: string): Promise<void> {
     if (!this.files.delete(p)) throw new Error(`missing ${p}`);
+  }
+  async exists(p: string): Promise<boolean> {
+    return this.files.has(p) || this.dirs.has(p);
+  }
+  async mkdir(p: string): Promise<void> {
+    this.dirs.add(p);
   }
 }
 
