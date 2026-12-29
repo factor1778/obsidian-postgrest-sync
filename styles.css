@@ -80,3 +80,13 @@
   font-size: 0.85em;
   color: var(--text-muted);
 }
+
+/* Ribbon icon spins while a sync is running (setRibbonState in main.ts). */
+.pgs-ribbon-spinning svg {
+  animation: pgs-ribbon-spin 1.1s linear infinite;
+}
+@keyframes pgs-ribbon-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

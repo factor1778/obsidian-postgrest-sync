@@ -8,8 +8,10 @@ import {
   PluginSettingTab,
   SecretComponent,
   Setting,
+  type TAbstractFile,
   TextComponent,
   requestUrl,
+  setIcon,
 } from "obsidian";
 import { PostgrestSyncSettings, DEFAULT_SETTINGS, SECRET_IDS } from "./settings";
 import {
@@ -32,6 +34,9 @@ import { buildSetupSql } from "./setup-sql";
 
 const STATE_FILE = "sync-state.json";
 const LEGACY_STATE_FILE = "sync-state.json"; // old builds wrote this to the vault root
+// Trailing debounce for event-driven syncs: vault events (including Obsidian's
+// frequent autosave writes) coalesce into one sync after activity settles.
+const SYNC_DEBOUNCE_MS = 10_000;
 
 /** requestUrl adapter (avoids CORS issues in the Obsidian renderer). */
 const requestUrlFn: RequestFn = async (url, init) => {
@@ -61,7 +66,7 @@ export default class PostgrestSyncPlugin extends Plugin {
     this.addCommand({
       id: "sync-now",
       name: "Sync now",
-      callback: () => void this.runSync(),
+      callback: () => this.syncNow(),
     });
 
     this.addCommand({
@@ -90,6 +95,14 @@ export default class PostgrestSyncPlugin extends Plugin {
       callback: () => void this.mergeConflicts(),
     });
 
+    // Left-ribbon (mobile toolbar) shortcut — manual sync, always reported.
+    // The icon reflects state: spins while syncing, alert on error.
+    this.ribbonEl = this.addRibbonIcon(
+      "cloud-sync",
+      "PostgREST Sync — sync now",
+      () => this.syncNow(),
+    );
+
     this.registerTriggers();
     this.registerForegroundSync();
     // Cold-start catch-up: sync immediately on load. requestSync(0) runs on
@@ -102,6 +115,13 @@ export default class PostgrestSyncPlugin extends Plugin {
   /** Plugin folder (always set at runtime for installed plugins). */
   private pluginDir(): string {
     return this.manifest.dir ?? "";
+  }
+
+  /** Prefix match against the user's exclude globs — same semantics as the
+   * sync engine's isExcluded. Keeps the plugin's own writes (state file,
+   * merge sidecars/index in the config folder) from self-triggering syncs. */
+  private isExcludedPath(path: string): boolean {
+    return this.settings.excludeGlobs.some((p) => path.startsWith(p));
   }
 
   private statePath(): string {
@@ -159,6 +179,7 @@ export default class PostgrestSyncPlugin extends Plugin {
   private syncTimer: number | null = null; // pending delayed sync (resume)
   private syncTrailing = false; // changes arrived during a running sync
   private syncing = false;
+  private syncManualPending = false; // a manual sync is queued → always report its result
   private reconcileHandle: number | null = null;
 
   private isConfigured(): boolean {
@@ -202,8 +223,9 @@ export default class PostgrestSyncPlugin extends Plugin {
    * Failure backoff delays whatever is scheduled (don't hammer a failing
    * server). Nothing is scheduled when the plugin isn't configured.
    */
-  private requestSync(delayMs: number): void {
+  private requestSync(delayMs: number, manual = false): void {
     if (!this.isConfigured()) return;
+    if (manual) this.syncManualPending = true;
     if (this.syncing) {
       this.syncTrailing = true; // coalesce into one trailing sync
       return;
@@ -245,12 +267,15 @@ export default class PostgrestSyncPlugin extends Plugin {
   }
 
   private registerTriggers(): void {
-    // Event-driven: any vault change triggers an immediate sync (requestSync
-    // coalesces bursts into at most one trailing sync). registerEvent
-    // auto-cleans on plugin unload.
-    const handler = () => {
+    // Event-driven: vault changes schedule a debounced sync (SYNC_DEBOUNCE_MS
+    // trailing — bursts coalesce into one sync after activity settles).
+    // Excluded paths (notably the plugin's own config-folder writes) are
+    // ignored. registerEvent auto-cleans on plugin unload.
+    const handler = (file: TAbstractFile, oldPath?: string): void => {
       if (!this.settings.liveSync) return; // manual-only mode
-      this.requestSync(0);
+      const oldExcluded = oldPath !== undefined && this.isExcludedPath(oldPath);
+      if (oldExcluded && this.isExcludedPath(file.path)) return;
+      this.requestSync(SYNC_DEBOUNCE_MS);
     };
     this.registerEvent(this.app.vault.on("create", handler));
     this.registerEvent(this.app.vault.on("modify", handler));
@@ -274,12 +299,28 @@ export default class PostgrestSyncPlugin extends Plugin {
   }
 
   private statusBarText: HTMLElement | null = null;
+  private ribbonEl: HTMLElement | null = null;
 
   private setStatus(text: string): void {
     if (!this.statusBarText) {
       this.statusBarText = this.addStatusBarItem();
     }
     this.statusBarText.setText(text);
+  }
+
+  /** Ribbon icon reflects sync state: spin while syncing, alert on error.
+   * Icon names verified against Obsidian's bundled icon registry. */
+  private setRibbonState(state: "idle" | "syncing" | "error"): void {
+    if (!this.ribbonEl) return;
+    setIcon(
+      this.ribbonEl,
+      state === "syncing"
+        ? "loader-2"
+        : state === "error"
+          ? "cloud-alert"
+          : "cloud-sync",
+    );
+    this.ribbonEl.toggleClass("pgs-ribbon-spinning", state === "syncing");
   }
 
   /**
@@ -293,14 +334,18 @@ export default class PostgrestSyncPlugin extends Plugin {
     void this.saveSettings();
   }
 
-  /** Trigger an immediate (leading-edge) sync — used from the settings UI. */
+  /** Trigger an immediate (leading-edge) sync — used from the settings UI and
+   * the command palette. Manual syncs always report their result, even a
+   * no-op one. */
   syncNow(): void {
-    this.requestSync(0);
+    this.requestSync(0, true);
   }
 
   /** Run one full sync cycle. Returns the report, or null if not configured. */
   async runSync(): Promise<SyncReport | null> {
     if (this.syncing) return null; // already running; requests coalesce via requestSync
+    const manual = this.syncManualPending;
+    this.syncManualPending = false;
     const s = this.settings;
     if (!s.baseUrl || !this.getJwtSecret() || !s.jwtRole) {
       new Notice("PostgREST Sync: configure base URL, JWT secret and role first.");
@@ -311,6 +356,7 @@ export default class PostgrestSyncPlugin extends Plugin {
       return null;
     }
     this.setStatus("PostgREST Sync: syncing…");
+    this.setRibbonState("syncing");
     this.syncing = true; // suppress event-triggered syncs during a cycle
     try {
       const client = this.buildClient();
@@ -386,21 +432,37 @@ export default class PostgrestSyncPlugin extends Plugin {
           `PostgREST Sync: cancelled — ${report.cancelled}. The server already holds rows; check your sync state before retrying.`,
         );
         this.setStatus("PostgREST Sync: cancelled (mass-push guard)");
+        this.setRibbonState("idle");
         return report;
       }
       const reboundPart = report.rebound ? ` ⟲${report.rebound}` : "";
       const stalePart = report.staleConflictsRemoved ? ` 🧹${report.staleConflictsRemoved}` : "";
       const summary = `↑${report.pushed} ↓${report.pulled} ⚠${report.conflicts} 🗑${report.softDeleted + report.deletedLocal}${reboundPart}${stalePart}`;
+      // Quiet by default: background (event/periodic) syncs only notify when
+      // something actually changed or failed — a no-op reconcile stays a
+      // status-bar update. Manual syncs always report.
+      const meaningful =
+        report.pushed +
+          report.pulled +
+          report.conflicts +
+          report.softDeleted +
+          report.deletedLocal +
+          report.renames +
+          report.rebound +
+          (report.staleConflictsRemoved ?? 0) >
+        0;
       if (report.errors.length) {
         // Log only paths/messages, never note content or keys.
         console.error("PostgREST Sync errors:", report.errors);
         this.noteFailure();
         new Notice(`PostgREST Sync done with ${report.errors.length} error(s): ${summary}`);
         this.setStatus(`PostgREST Sync: ⚠ ${report.errors.length} errors`);
+        this.setRibbonState("error");
       } else {
         this.noteSuccess();
-        new Notice(`PostgREST Sync: ${summary}`);
+        if (meaningful || manual) new Notice(`PostgREST Sync: ${summary}`);
         this.setStatus(`PostgREST Sync: ✓ ${new Date().toLocaleTimeString()}`);
+        this.setRibbonState("idle");
       }
       return report;
     } catch (e) {
@@ -408,6 +470,7 @@ export default class PostgrestSyncPlugin extends Plugin {
       this.noteFailure();
       new Notice(`PostgREST Sync failed: ${String(e)}`);
       this.setStatus("PostgREST Sync: ✗ error");
+      this.setRibbonState("error");
       return null;
     } finally {
       this.syncing = false;
@@ -415,7 +478,7 @@ export default class PostgrestSyncPlugin extends Plugin {
       // so the last edit is never left unsynced. (Coalesces bursts into one.)
       if (this.syncTrailing) {
         this.syncTrailing = false;
-        this.requestSync(0);
+        this.requestSync(SYNC_DEBOUNCE_MS);
       }
     }
   }
@@ -504,7 +567,8 @@ export default class PostgrestSyncPlugin extends Plugin {
     this.syncing = true;
     const release = (): void => {
       this.syncing = false;
-      this.requestSync(0);
+      // Flush after a conflict resolution: the user acted, so always report.
+      this.requestSync(0, true);
     };
     try {
       const vault = new ObsidianVaultAdapter(this.app.vault, this.app.fileManager);

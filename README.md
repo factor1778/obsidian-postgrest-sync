@@ -50,7 +50,8 @@ store release. See `TODO.md`.
   every device once the server version moves past the conflict
 - ⚡ **Live sync** — immediate on vault changes (bursts coalesce into one
   trailing sync), catch-up on mobile foreground resume, periodic reconciliation
-  (default 5 min, configurable); manual "Sync now" anytime
+  (default 5 min, configurable); manual sync anytime — command, settings, or
+  the left-ribbon icon
 - 🛡️ **Production safety rails** — mass-push confirmation guard, state backup
   rotation, restore binding (state loss self-heals), orphan-row prune,
   watermark integrity (failed pulls retry, never skip)
@@ -273,6 +274,9 @@ Watch the status bar; the notice summarizes `↑pushed ↓pulled ⚠conflicts �
 | **Re-encrypt all notes** | After a passphrase change: asks for the old passphrase in a modal (never stored), decrypts, re-encrypts everything |
 | **Prune unknown server rows** | Hard-deletes rows this device's state doesn't know (orphan cleanup) — preview + confirm modal, 60s recency grace |
 | **Merge conflicts** | Pairs `X (conflict-….md)` copies with their base notes; auto-merges clean 3-way merges, asks keep-left/keep-right/skip for the rest (side origin + timestamp shown) |
+
+The left-ribbon icon triggers the same manual sync — it spins while a sync is
+running and turns to an alert on error.
 
 ---
 
